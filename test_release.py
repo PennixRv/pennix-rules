@@ -159,15 +159,25 @@ class RuleChangeTests(unittest.TestCase):
             verify_release.check_policy(providers, profile["rules"], guards)
 
     def test_formal_gemini_guard_cannot_be_replaced_by_ordinary_scope(self):
-        import yaml
-        root = Path(__file__).with_name("examples")
-        configuration_data = configuration.load(root)
-        policy = configuration_data.policy
-        targets, refs = configuration.route_layout((("rules", policy["rules"]),), policy["providers"], "rules")
-        automatic, probes = policy["automatic_updates"], configuration_data.probes
+        automatic = {"roles": ROLES}
+        refs = {"ai": "ChatGPT", "gemini": "Gemini", "local": "DIRECT", "mixed": "DIRECT", "domestic-ip": "DIRECT"}
+        targets = set(refs.values())
+        probes = {
+            "guards": {"openai_suffixes": {"provider": "ai", "domains": ["ai.example"]},
+                       "gemini_suffixes": {"provider": "gemini", "domains": ["gemini.example"]},
+                       "domestic_anchors": {"provider": "local", "domains": ["local.example"]},
+                       "direct_ports": {"provider": "mixed"}},
+            "baseline": {"ai.example": ["RuleSet(ai)", "ChatGPT"]},
+            "converged": {"gemini.example": ["RuleSet(gemini)", "Gemini"]},
+            "geo": {"rules": ["MATCH,TEST"],
+                    "probes": {"site.example": ["GeoSite(example)", "TEST"],
+                               "[2001:db8::1]": ["GeoIP(test)", "TEST"],
+                               "[2001:db8::2]": ["IPASN(123)", "TEST"],
+                               "otherwise.example": ["Match", "TEST"]}},
+        }
         with patch.dict("os.environ", {"RULES_FORMAL_READBACK": "1"}):
             configuration.validate_probes(probes, targets, refs, automatic)
-            missing = yaml.safe_load((root / "probes.yaml").read_bytes())
+            missing = deepcopy(probes)
             del missing["guards"]["gemini_suffixes"]
             with self.assertRaisesRegex(ValueError, "required for the formal Gemini policy"):
                 configuration.validate_probes(missing, targets, refs, automatic)
