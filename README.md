@@ -7,7 +7,7 @@
 1. 将 `compose.env.example` 复制为权限为 `0600` 的 `.env`，填入自有镜像版本或摘要、部署目录、发布进程的 UID/GID、PRM 凭据和静态源站地址。生产下载入口在反代端使用 HTTPS。
 2. 在私有配置目录提供 `sources.yaml`、`household-rules.yaml` 和 `probes.yaml`，结构参见 [examples](examples)。`sources.yaml` 声明规则上游、规则集、路由顺序、四库来源和自动更新策略。`household-rules.yaml` 是家庭增补规则。`probes.yaml` 的 `baseline`、`converged` 是路由探针，`guards` 声明必需的规则保护及作用范围，`geo` 声明四库用例。探针按域名或地址填写 `[Mihomo 匹配说明, 策略组]`。
 3. 准备独立的 PRM 数据和发布状态目录，让发布进程可读写状态、只读配置。由现有部署迁移时保留 `state/current` 和 `.publish.lock` 的消费者路径。静态源站用同一 UID/GID 只读挂载状态。
-4. 运行以下命令。新 PRM 数据可用 `seed` 初始化，已有数据继续按原配置或通过 `adopt-config` 核对后登记。
+4. 运行以下命令。空白 PRM 数据目录可由具备该目录写权限的维护者运行 `python3 -m prm_release seed --prm-data <现有PRM数据目录>` 初始化；已有数据继续按原配置或通过 `adopt-config` 核对后登记。不要将 PRM 数据路径挂进常驻发布器。
 
 ```sh
 docker compose pull
@@ -28,9 +28,9 @@ docker compose exec publisher python3 -m prm_release publish
 
 从 `v0.1.5` 迁移时，先导入现用四库定义、现用自动放行组名及探针断言，并显式配置现用时区和时段。用新镜像和对应配置运行 `check-config` 后再切换发布器。公开路径、现役清单和 `.scheduled-slot` 标记均可沿用。检查命令只读取配置，在联网聚合和写状态前检查所需字段及引用。
 
-经过人工审阅的规则变更使用 `stage --reviewed /data/config/expected.yaml`，再按报告中的批次运行 `promote <batch>`。私有参考包含当时的 `base` 批次与完整预期 `bundle`，后者包含 `rule-providers`、`rules`。从已知批次构建时固定其实际规则源版本并沿用四库。现役清单保留当时采用的探针，供候选与现役规则交叉验证。移除保护性域名或替换受保护集合时复用同一审阅入口。要采用已审阅的上游提交，另提供 `sources` 和 `advance`，分别按源标识明确 `[仓库, 完整提交]` 并按名称列出采用新版的集合。未点名集合仍用现役的有效来源。首次发布的 `base` 为空字符串，参考须提供 `sources`。预期规则应独立核对并保存在私有配置目录。
+经过人工审阅的规则变更使用 `stage --reviewed /data/config/expected.yaml`，再按报告中的批次运行 `promote <batch>`。私有参考包含当时的 `base` 批次与完整预期 `bundle`，后者包含 `rule-providers`、`rules`。从已知批次构建时固定其实际规则源版本并沿用四库。现役清单保留当时采用的探针，供候选与现役规则交叉验证。移除保护性域名或替换受保护集合时复用同一审阅入口。要采用已审阅的上游提交，另提供 `sources` 和 `advance`，分别按源标识明确 `[仓库, 完整提交]` 并按名称列出采用新版的集合。未点名集合仍用现役的有效来源。首次发布时，`base` 为空字符串，参考须提供 `sources`；四库须分别核实再分发许可后才能暂存。示例保留沿用中的 GeoSite 来源声明，不能用它代签从空白状态重新发布。预期规则应独立核对并保存在私有配置目录。
 
-路由器应将公开文件请求转发到源站的 `/active/`，其中包括 `GeoSite.dat`、`GeoIP.dat`、`Country.mmdb`、`ASN.mmdb` 和 `rules/mihomo/<id>.yaml`。源站的 NAS 映射只允许 `ORIGIN_ALLOWED_IP` 访问，内部校验端口留在 Compose 网络。使用生产公网 URL 进行逐文件回读时，设置 `RULES_ORIGIN_URL` 为该入口的基地址。
+路由器应将公开文件请求转发到源站的 `/active/`，其中包括 `GeoSite.dat`、`GeoIP.dat`、`Country.mmdb`、`ASN.mmdb` 和 `rules/mihomo/<id>.yaml`。源站的 NAS 映射只允许 `ORIGIN_ALLOWED_IP` 访问，内部校验端口留在 Compose 网络。正式部署启用 `RULES_FORMAL_READBACK=1` 并将 `RULES_ORIGIN_URL` 指向正式 HTTPS 基地址。发布器从同一响应校验四库正文、来源链接、声明的许可和归属；反代维护者负责使这些标头与实际来源一致。这一核对不能替代许可审查。正式规则组名须为纯文字，原 Claude 规则使用默认代理。规则指向 `Gemini` 时，在 `probes.yaml` 的 `guards.gemini_suffixes` 中列出专用规则集和必须保留的域名后缀；普通自动采纳策略不得指向 ChatGPT 或 Gemini。规则发布中断后，`reconcile` 可在锁内检查并结清本次正式供件，不要求重新启动 PRM 作业。
 
 ## 验证
 

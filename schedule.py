@@ -35,7 +35,7 @@ def publish_slot(stop, slot):
             result = subprocess.run(command, timeout=840)
         except subprocess.TimeoutExpired:
             print("Scheduled publication reached its timeout", flush=True)
-            return
+            return "timeout"
         print(f"Scheduled publication exited with status {result.returncode}", flush=True)
         if result.returncode != prm_release.TEMPORARY_FAILURE or attempt == 1 or stop.wait(30):
             return
@@ -62,12 +62,16 @@ def main():
     state = Path(os.environ.get("RULES_STATE", "/data/state"))
     marker = state / ".scheduled-slot"
     while not stop.is_set():
-        try:
-            prm_release.api("config", timeout=5)
-            break
-        except (URLError, TimeoutError, ConnectionError, IncompleteRead, RuntimeError):
-            stop.wait(5)
-    while not stop.is_set():
+        if (state / "pending.json").exists():
+            try:
+                result = subprocess.run([sys.executable, "-m", "prm_release", "reconcile"], timeout=840)
+            except subprocess.TimeoutExpired:
+                print("Pending rule reconciliation reached its timeout", flush=True)
+            else:
+                if result.returncode == 0:
+                    continue
+            stop.wait(60)
+            continue
         slot = due_slot(datetime.now(timezone.utc), zone, slots)
         # Keep the on-disk marker in the previous release's fixed clock.
         recorded = slot.astimezone(MARKER_ZONE).strftime(SLOT_FORMAT)
@@ -76,7 +80,11 @@ def main():
             datetime.strptime(prior, SLOT_FORMAT)
         if prior < recorded:
             print(f"Scheduled publication for {slot.strftime(SLOT_FORMAT)} {zone.key}", flush=True)
-            publish_slot(stop, slot.strftime(SLOT_FORMAT))
+            slot_text = slot.strftime(SLOT_FORMAT)
+            if publish_slot(stop, slot_text) == "timeout":
+                prm_release.write_json(state / "last-scheduled-timeout.json",
+                                       {"slot": slot_text, "status": "timeout_unconfirmed",
+                                        "recorded_at": datetime.now(timezone.utc).isoformat()})
             pending = marker.with_suffix(".scheduled-slot.tmp")
             pending.write_text(recorded + "\n")
             pending.replace(marker)

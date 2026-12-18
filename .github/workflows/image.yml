@@ -19,12 +19,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Verify release source
+        if: github.ref_type == 'tag' && github.event_name == 'push'
+        run: git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
       - name: Build and test
         run: |
           docker build --pull --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag home-rules:test .
           docker run --rm --user 12345:12345 home-rules:test sh -ec \
-            'command -v curl git nginx; python3 -m unittest -v'
+            'command -v curl git nginx; python3 -m unittest -v; apk info -v | sort'
       - name: Publish release tag
         if: github.ref_type == 'tag' && github.event_name == 'push'
         env:
@@ -33,4 +37,16 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker tag home-rules:test "$image"
-          docker push "$image"
+          tested=$(docker image inspect home-rules:test --format '{{.Id}}')
+          test "$(docker image inspect home-rules:test --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+          manifest=$(docker buildx imagetools inspect --raw "$image" 2>"$RUNNER_TEMP/registry-error") || {
+            grep -Eiq 'manifest unknown|: not found$' "$RUNNER_TEMP/registry-error" || {
+              cat "$RUNNER_TEMP/registry-error" >&2; exit 1;
+            }
+            docker push --platform linux/amd64 "$image"
+            manifest=$(docker buildx imagetools inspect --raw "$image")
+          }
+          test "$(jq -er '.config.digest' <<<"$manifest")" = "$tested"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image")
+          printf 'Commit: `%s`\n\nImage: `%s@%s`\n\nPlatform: `linux/amd64`\n\nTested config: `%s`\n' \
+            "$GITHUB_SHA" "${image%:*}" "$digest" "$tested" >> "$GITHUB_STEP_SUMMARY"

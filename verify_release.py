@@ -1,6 +1,7 @@
 import shutil
 import socket
 import subprocess
+from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -11,7 +12,21 @@ from configuration import GEO_FILES, target_index
 from mihomo import mihomo_binary
 
 
-def check_policy(providers, rules, guards):
+def probe_authority(host):
+    try:
+        address = ip_address(host.strip("[]"))
+    except ValueError:
+        return f"{host.lower()}:443"
+    return f"[{address}]:443" if isinstance(address, IPv6Address) else f"{address}:443"
+
+
+class ProtectedProviderError(ValueError):
+    def __init__(self, provider, detail):
+        super().__init__(detail)
+        self.provider = provider
+
+
+def check_policy(providers, rules, guards, *, converged=False):
     kinds = [rule.split(",", 1)[0] for rule in rules]
     if not kinds or kinds[-1] != "MATCH" or "MATCH" in kinds[:-1]:
         raise ValueError("Expected one final MATCH")
@@ -21,29 +36,33 @@ def check_policy(providers, rules, guards):
         raise ValueError(f"Rule provider inventory differs from routing references: {sorted(unique ^ providers.keys())}")
     if len(unique) != len(references):
         raise ValueError("A rule provider appears more than once in routing")
-    suffix_guard = guards["openai_suffixes"]
-    openai = set(providers[suffix_guard["provider"]]["payload"])
-    for suffix in suffix_guard["domains"]:
-        if f"DOMAIN-SUFFIX,{suffix}" not in openai:
-            raise ValueError(f"OpenAI domain suffix coverage lost: {suffix}")
+    for key, service in (("openai_suffixes", "OpenAI"), ("gemini_suffixes", "Gemini")):
+        if key not in guards:
+            continue
+        guard = guards[key]
+        provider = guard["provider"]
+        payload = set(providers[provider]["payload"])
+        for suffix in guard["domains"]:
+            if f"DOMAIN-SUFFIX,{suffix}" not in payload:
+                raise ProtectedProviderError(provider, f"{service} domain suffix coverage lost: {suffix}")
     domestic_guard = guards["domestic_anchors"]
-    entries = {tuple(item.split(",")[:2]) for item in providers[domestic_guard["provider"]]["payload"]}
+    provider = domestic_guard["provider"]
+    entries = {tuple(item.split(",")[:2]) for item in providers[provider]["payload"]}
     for host in domestic_guard["domains"]:
         labels = host.split(".")
         suffixes = (".".join(labels[i:]) for i in range(len(labels)))
         if ("DOMAIN", host) not in entries and not any(
             ("DOMAIN-SUFFIX", suffix) in entries for suffix in suffixes
         ):
-            raise ValueError(f"Domestic domain coverage lost: {host}")
+            raise ProtectedProviderError(provider, f"Domestic domain coverage lost: {host}")
+    if converged:
+        provider = guards["direct_ports"]["provider"]
+        if any(item.startswith(("DST-PORT,", "SRC-PORT,")) for item in providers[provider]["payload"]):
+            raise ProtectedProviderError(provider, "An independent port condition remains in the mixed direct provider")
 
 
 def check_core(root, geo, providers, rules, probe_config, converged=False, additional=None):
-    guards = probe_config["guards"]
-    check_policy(providers, rules, guards)
-    if converged:
-        port_conditions = ("DST-PORT,", "SRC-PORT,")
-        if any(item.startswith(port_conditions) for item in providers[guards["direct_ports"]["provider"]]["payload"]):
-            raise ValueError("An independent port condition remains in the mixed direct provider")
+    check_policy(providers, rules, probe_config["guards"], converged=converged)
     probes = probe_config["baseline"]
     if converged:
         probes = probes | probe_config["converged"]
@@ -70,10 +89,12 @@ def run_probes(binary, root, providers, rules, dat_mode, probes):
         rewritten.append(",".join(fields))
 
     expected = {}
+    authorities = {}
     for host, (rule, target) in probes.items():
         if target not in targets:
             raise ValueError(f"Expected policy {target} for {host} is missing")
         expected[host] = (f"match {rule} using {targets[target]}[").lower()
+        authorities[host] = probe_authority(host)
 
     with socket.socket() as reserving:
         reserving.bind(("127.0.0.1", 0))
@@ -104,8 +125,9 @@ def run_probes(binary, root, providers, rules, dat_mode, probes):
             deadline = monotonic() + 5
             while missing:
                 for host in missing:
+                    authority = authorities[host]
                     with socket.create_connection(("127.0.0.1", port), 2) as probe:
-                        probe.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode())
+                        probe.sendall(f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode())
                         with probe.makefile("rb") as response:
                             status = response.readline()
                             if b" 200 " not in status:
@@ -119,14 +141,14 @@ def run_probes(binary, root, providers, rules, dat_mode, probes):
                                 pass
                 results = log.read_text().lower().splitlines()
                 missing = [host for host, match in probes.items() if not any(
-                    f"--> {host}:443" in line and expected[host] in line for line in results
+                    f"--> {authorities[host]} " in line and expected[host] in line for line in results
                 )]
                 if not missing:
                     break
                 if monotonic() >= deadline or core.poll() is not None:
                     details = [
                         line[line.index("-->"):] for line in results if "-->" in line
-                        and any(f"--> {host}:443" in line for host in missing)
+                        and any(f"--> {authorities[host]} " in line for host in missing)
                     ]
                     policies = {host: probes[host] for host in missing}
                     raise ValueError(f"Unexpected Mihomo rule or policy (dat={dat_mode}): {policies}; {details}")
