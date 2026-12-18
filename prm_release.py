@@ -14,6 +14,7 @@ import shutil
 import subprocess
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 import yaml
@@ -46,22 +47,26 @@ def transient_network_error(error):
     return isinstance(error, (URLError, TimeoutError, ConnectionError, IncompleteRead))
 
 
-def request(url, body=None, private=False, limit=64 << 20, timeout=45):
+def request(url, body=None, private=False, limit=64 << 20, timeout=45, *, formal=False):
     data = json.dumps(body).encode() if body is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     if private:
         headers["Authorization"] = "Bearer " + os.environ["PRM_ADMIN_TOKEN"]
     with urlopen(Request(url, data=data, headers=headers), timeout=timeout) as response:
+        if formal and (response.getcode() != 200 or response.geturl() != url):
+            raise RuntimeError(f"Formal rule readback did not return a direct 200: {url}")
         raw = response.read(limit + 1)
-    if len(raw) > limit:
-        raise RuntimeError(f"Response exceeded size limit: {url}")
-    return raw
+        if len(raw) > limit:
+            raise RuntimeError(f"Response exceeded size limit: {url}")
+        return (raw, response.headers) if formal else raw
 
 
 def api(path, body=None, timeout=45):
     try:
         raw = request(f"{PRM}/api/v1/{path}", body, private=True, timeout=timeout)
     except HTTPError as exc:
+        if transient_network_error(exc):
+            raise
         try:
             error = json.loads(exc.read(16384)).get("error", {})
         except (UnicodeError, ValueError):
@@ -113,14 +118,12 @@ def desired_rules(policy, versions):
     return result
 
 
-def seed(policy):
+def seed(policy, data):
     config = {
         "clients": CLIENTS,
         "rules": desired_rules(policy, policy["sources"]),
         "update": {"schedule": {"mode": "manual"}},
     }
-    data = BASE / "data"
-    data.mkdir(exist_ok=True)
     with (data / "config.yaml").open("x") as output:
         yaml.safe_dump(config, output, sort_keys=False)
 
@@ -191,23 +194,35 @@ def update(policy, report, versions=None, *, resolved=None):
         versions = sources(policy)
     report["sources"] = versions
     desired = resolved if resolved is not None else desired_rules(policy, versions)
+    if api("updates/current") is not None:
+        raise RuntimeError("An existing PRM job must settle before applying rule configuration")
     initial = api("config")
     running = initial["config"]
+    patch_state = STATE / "pending-prm-config.json"
+    if patch_state.exists():
+        pending = json.loads(patch_state.read_bytes())
+        if running == pending["after"]:
+            write_json(STATE / "managed-config.json", running)
+        elif running != pending["before"] or initial["version"] != pending["version"]:
+            raise RuntimeError("PRM configuration drifted during a pending managed patch")
+        patch_state.unlink()
     checked_config(running, desired)
     report["previous_provider_layout_matches"] = unpinned(running["rules"]) == unpinned(desired)
     operations = rule_updates(running["rules"], desired)
     for kind in GEO_FIELDS:
         if kind in running:
             operations.append({"op": f"update_{kind}", "value": None})
-    if operations:
-        api("config/patch", {"version": initial["version"], "ops": operations})
-    config = api("config")
     expected = running | {"rules": desired}
     for kind in GEO_FIELDS:
         expected.pop(kind, None)
+    if operations:
+        write_json(patch_state, {"before": running, "after": expected, "version": initial["version"]})
+        api("config/patch", {"version": initial["version"], "ops": operations})
+    config = api("config")
     if config["config"] != expected:
         raise RuntimeError("PRM effective rules did not match the resolved configuration")
     write_json(STATE / "managed-config.json", expected)
+    patch_state.unlink(missing_ok=True)
     job = api("updates", {"scope": "all"})["id"]
     report["prm_job"] = job
     deadline = monotonic() + 420
@@ -371,10 +386,46 @@ def point(name, version):
 
 
 def check_public(release):
+    check_readback_origin()
     files = release_files(release.parent)
+    formal = os.environ.get("RULES_FORMAL_READBACK") == "1"
+    if formal:
+        geo = json.loads((release.parent / "manifest.json").read_bytes())["geo"]
     for name in files:
-        if request(f"{ORIGIN}/{name}") != (release / name).read_bytes():
+        if formal:
+            body, headers = request(f"{ORIGIN}/{name}", formal=True)
+            if name in GEO_FILES:
+                check_attribution(name, geo[name], headers)
+        else:
+            body = request(f"{ORIGIN}/{name}")
+        if body != (release / name).read_bytes():
             raise RuntimeError(f"Public content differs: {name}")
+
+
+def check_attribution(name, record, headers):
+    definition = geo_identity(name, record)
+    if definition is None:
+        raise ValueError(f"Unverifiable published Geo source: {name}")
+    source = (f"https://github.com/{definition['repository']}" if definition["method"] == "github"
+              else f"https://db-ip.com/db/download/ip-to-{definition['kind']}-lite")
+    links = {(url, relation) for value in headers.get_all("Link", [])
+             for url, relation in re.findall(r'<([^>]+)>;\s*rel="([^"]+)"', value)}
+    license_url = {"CC BY 4.0": "https://creativecommons.org/licenses/by/4.0/",
+                   "CC BY-SA 4.0": "https://creativecommons.org/licenses/by-sa/4.0/"}
+    license_name = definition["license"]
+    attribution = headers.get("X-Geo-Attribution", "")
+    if ((source, "via") not in links or not attribution.strip()
+            or (definition["method"] == "db-ip" and "https://db-ip.com" not in attribution)
+            or (license_name is not None and (license_url.get(license_name), "license") not in links)):
+        raise ValueError(f"Public Geo attribution differs from the verified source: {name}")
+
+
+def check_readback_origin():
+    if os.environ.get("RULES_FORMAL_READBACK") == "1":
+        url = urlsplit(ORIGIN)
+        if (url.scheme != "https" or not url.hostname or url.username is not None
+                or url.query or url.fragment):
+            raise ValueError("Formal rules readback requires an explicit HTTPS origin")
 
 
 def release_files(release):
@@ -394,6 +445,11 @@ def release_files(release):
     if actual != set(files):
         raise ValueError("Release files differ from the manifest")
     return files
+
+
+def release_assets(release, files):
+    return {name: sha256((release / name).read_bytes()).hexdigest()
+            for name in ("rules.yaml", *(f"public/{file}" for file in files))}
 
 
 def recover():
@@ -507,7 +563,11 @@ def migration_fallback(old, candidate, probes):
         bundle = yaml.safe_load((fallback / "rules.yaml").read_bytes())
         verify_release.check_core(fallback, public, bundle["rule-providers"], bundle["rules"],
                                   metadata.get("probes", probes))
-        write_json(fallback / "manifest.json", metadata | {"version": version, "base": old, "geo": new["geo"]})
+        files = metadata["files"]
+        write_json(fallback / "manifest.json", metadata | {
+            "version": version, "base": old, "geo": new["geo"], "fallback_for": candidate,
+            "assets": release_assets(fallback, files),
+        })
         release_files(fallback)
     except Exception:
         shutil.rmtree(fallback)
@@ -548,10 +608,12 @@ def dependent_providers(failed, inputs):
     held = set(failed)
     while True:
         urls = {entry["url"] for name in held for entry in inputs[name]["sources"] if "url" in entry}
-        more = {
+        references = {entry["ref"] for name in held for entry in inputs[name]["sources"] if "ref" in entry}
+        # A retained provider's bytes describe the old revisions of its references, too.
+        more = (references | {
             name for name, rule in inputs.items()
             if any(entry.get("ref") in held or entry.get("url") in urls for entry in rule["sources"])
-        } - held
+        }) - held
         if not more:
             return held
         held.update(more)
@@ -608,8 +670,8 @@ def build_release(settings, report, release, reviewed=None):
             raise ValueError("A changed Geo source requires a redistribution license")
     if reviewed is None:
         for key, old_guard in prior_probes["guards"].items():
-            guard = probes["guards"][key]
-            if old_guard["provider"] != guard["provider"] or set(old_guard.get("domains", ())) - set(
+            guard = probes["guards"].get(key, {})
+            if old_guard["provider"] != guard.get("provider") or set(old_guard.get("domains", ())) - set(
                 guard.get("domains", ())
             ):
                 raise ReviewRequired(f"Protected probe {key} changed; stage reviewed rules")
@@ -640,6 +702,9 @@ def build_release(settings, report, release, reviewed=None):
             resolved = fixed_provider_versions(desired, previous)
     elif prior is None:
         raise ReviewRequired("First publication requires an independent reviewed bundle")
+
+    if not prior and any(definition["license"] is None for definition in definitions.values()):
+        raise ReviewRequired("First publication requires a verified redistribution license for each Geo source")
 
     if observed:
         pins = observed["sources"]
@@ -699,6 +764,18 @@ def build_release(settings, report, release, reviewed=None):
             or api("updates?limit=1")["items"][0]["id"] != job or api("config") != config):
         raise RuntimeError("PRM config or output changed during collection")
     rules = [*policy["early_rules"], *settings.household, *policy["rules"]]
+    if prior is not None and reviewed is None:
+        while True:
+            try:
+                verify_release.check_policy(providers, rules, probes["guards"], converged=True)
+            except verify_release.ProtectedProviderError as error:
+                if (error.provider in held
+                        or providers[error.provider] == old["rule-providers"].get(error.provider)):
+                    raise
+                report.setdefault("protection_failures", {})[error.provider] = str(error)
+                held = keep_previous(held | {error.provider})
+            else:
+                break
     providers = {name: providers[name] for name in policy["providers"]}
     bundle = {"rule-providers": providers, "rules": rules}
     if reviewed is not None and bundle != reviewed["bundle"]:
@@ -740,6 +817,7 @@ def build_release(settings, report, release, reviewed=None):
     metadata = {"version": release.name, "base": base, "sources": versions, "geo": geo_versions, "job": job,
                 "rule_inputs": actual_inputs, "local_config": settings.versions, "probes": probes,
                 "files": [str(p.relative_to(public)) for p in sorted(public.rglob("*")) if p.is_file()]}
+    metadata["assets"] = release_assets(release, metadata["files"])
     write_json(release / "manifest.json", metadata)
 
 
@@ -748,6 +826,8 @@ def publish(version, probes, rollback=False):
     release = RELEASES / version
     metadata = json.loads((release / "manifest.json").read_text())
     files = release_files(release)
+    if "assets" in metadata and release_assets(release, files) != metadata["assets"]:
+        raise RuntimeError("Staged rule assets differ from the verified candidate")
     public = release / "public"
     if not rollback and metadata.get("base") != old:
         raise RuntimeError("Staged release was verified against a different current batch")
@@ -798,6 +878,8 @@ def run(action, version, settings, report, reviewed=None):
             if metadata.get("local_config") != settings.versions:
                 raise RuntimeError("Candidate configuration differs; stage a new candidate")
             check_configuration_version(settings.versions)
+            if "assets" not in metadata and metadata.get("base") == current():
+                raise RuntimeError("Candidate has no verified asset inventory; stage a new candidate")
         return publish(version, settings.probes, rollback=action == "rollback")
     if action == "adopt-config":
         policy = settings.policy
@@ -809,21 +891,22 @@ def run(action, version, settings, report, reviewed=None):
     if action == "publish" and base:
         prior = RELEASES / base
         metadata = json.loads((prior / "manifest.json").read_bytes())
-        report["input_snapshot"] = automatic_inputs(settings, report, metadata)
         slot = report.get("slot")
         last_scheduled = STATE / "last-scheduled.json"
         if slot:
             previous = json.loads(last_scheduled.read_bytes()) if last_scheduled.exists() else {}
-            if previous.get("public_check_day") != slot[:10]:
+            if previous.get("public_check_day") != slot[:10] or previous.get("current_release") != base:
                 check_public(prior / "public")
             report["public_check_day"] = slot[:10]
+        report["input_snapshot"] = automatic_inputs(settings, report, metadata)
+        if slot:
             if (
                 previous.get("status") in {"published", "unchanged", "review"}
                 and previous.get("current_release") == base
                 and previous.get("input_snapshot") == report["input_snapshot"]
                 and memoizable(previous) and memoizable(report)
             ):
-                for key in ("retained_providers", "reviewed_out", "rule_changes", "detail"):
+                for key in ("retained_providers", "protection_failures", "reviewed_out", "rule_changes", "detail"):
                     if key in previous:
                         report[key] = previous[key]
                 report["skipped_build"] = True
@@ -844,23 +927,35 @@ def run(action, version, settings, report, reviewed=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["check-config", "seed", "stage", "publish", "promote", "rollback", "adopt-config"])
+    parser.add_argument("action", choices=["check-config", "seed", "stage", "publish", "promote", "rollback",
+                                           "adopt-config", "reconcile"])
     parser.add_argument("version", nargs="?")
     parser.add_argument("--reviewed", type=Path, help="Private YAML with the base and complete expected rules")
     parser.add_argument("--slot", help="Scheduled local check as YYYY-MM-DDTHH:MM")
+    parser.add_argument("--prm-data", type=Path, help="Existing PRM data directory for seed")
     args = parser.parse_args()
     os.umask(0o077)
+    if args.action == "reconcile":
+        check_readback_origin()
+        with (STATE / ".publish.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            recover()
+        return
     try:
         settings = configuration.load(POLICY_DIR)
         if args.action == "check-config":
             configuration.schedule_settings(os.environ)
+        if args.action in {"check-config", "publish", "promote", "rollback"}:
+            check_readback_origin()
     except (OSError, ValueError) as error:
         parser.exit(2, f"{error}\n")
     if args.action == "check-config":
         print("Configuration valid")
         return
     if args.action == "seed":
-        seed(settings.policy)
+        if args.prm_data is None or not args.prm_data.is_dir():
+            parser.error("seed requires --prm-data pointing to the existing PRM data directory")
+        seed(settings.policy, args.prm_data)
         return
     if args.action in ("promote", "rollback") and (not args.version or not VERSION.fullmatch(args.version)):
         parser.error(f"{args.action} requires a version")

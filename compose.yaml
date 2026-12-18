@@ -1,3 +1,5 @@
+name: pennix-rules
+
 services:
   prm:
     image: ghcr.io/fl0w1nd/prm:0.1.4@sha256:81669f76c4aaa502d4e3b44616fb99f7925aa8e2ff25e8dd00c8f50899130a55
@@ -5,7 +7,7 @@ services:
     environment:
       PRM_ADMIN_TOKEN: ${PRM_ADMIN_TOKEN:?required}
     volumes:
-      - ${PRM_DATA:?required}:/data
+      - {type: bind, source: "${PRM_DATA:?required}", target: /data, bind: {create_host_path: false}}
 
   publisher:
     image: ${HOME_RULES_IMAGE:?required}
@@ -28,8 +30,8 @@ services:
       PUBLISH_TIMEZONE: ${PUBLISH_TIMEZONE:?required}
       PUBLISH_CHECK_TIMES: ${PUBLISH_CHECK_TIMES:?required}
     volumes:
-      - ${HOME_RULES_CONFIG:?required}:/data/config:ro
-      - ${HOME_RULES_STATE:?required}:/data/state
+      - {type: bind, source: "${HOME_RULES_CONFIG:?required}", target: /data/config, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${HOME_RULES_STATE:?required}", target: /data/state, bind: {create_host_path: false}}
     command: ["python3", "/app/schedule.py"]
 
   origin:
@@ -44,5 +46,5 @@ services:
     ports:
       - "${ORIGIN_BIND:?required}:8080"
     volumes:
-      - ${HOME_RULES_STATE:?required}:/data/state:ro
+      - {type: bind, source: "${HOME_RULES_STATE:?required}", target: /data/state, read_only: true, bind: {create_host_path: false}}
     command: ["python3", "/app/origin.py"]

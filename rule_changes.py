@@ -171,13 +171,13 @@ def compare(prior_bundle, candidate_bundle, automatic_additions=(), *, automatic
             return
         other = "ip" if kind.startswith("domain") else "domain"
         first, last = sorted((old.position, new.position))
-        intervening = set()
-        for index in (prior, candidate):
-            intervening.update(
-                match.target for match in index.conditions[other] | index.conditions["opaque"]
-                if first <= match.position < last
-            )
-        if intervening - {old.target, new.target}:
+        intervening = [
+            match for index in (prior, candidate)
+            for match in index.conditions[other] | index.conditions["opaque"]
+            if first <= match.position < last
+        ]
+        if any(match.target not in {old.target, new.target} for match in intervening) or (
+                old == prior.fallback and old.target != new.target and intervening):
             status = "conditional"
         elif old.target == new.target:
             status = "equivalent"

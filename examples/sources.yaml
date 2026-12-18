@@ -5,6 +5,8 @@ sources:
 providers:
   ai-example:
     sources: [{content: 'DOMAIN-SUFFIX,ai.example'}]
+  gemini-example:
+    sources: [{content: 'DOMAIN-SUFFIX,gemini.example'}]
   local-example:
     sources: [{content: 'DOMAIN,local.example'}]
   mixed-example:
@@ -20,6 +22,7 @@ providers:
 early_rules: []
 rules:
   - 'RULE-SET,ai-example,AI'
+  - 'RULE-SET,gemini-example,Gemini'
   - 'RULE-SET,local-example,DIRECT'
   - 'RULE-SET,mixed-example,DIRECT'
   - 'RULE-SET,domestic-ip-example,DIRECT,no-resolve'

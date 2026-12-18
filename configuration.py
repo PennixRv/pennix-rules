@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import time
 from hashlib import sha256
 from ipaddress import ip_address
+import os
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -209,14 +210,22 @@ def route_layout(sets, providers, path):
     return targets, refs
 
 
+def validate_publication_targets(targets):
+    builtin = {"DIRECT", "REJECT", "REJECT-DROP", "PASS"}
+    for target in sorted(targets - builtin):
+        require(target != "Claude" and all(part.isalpha() for part in target.split(" ")),
+                "rules", f"expected a plain policy group name without a Claude group: {target}")
+
+
 def validate_automation(automatic, refs):
     path = "automatic_updates"
     mapping(automatic, path, ("roles",), ("proxy", "proxy_removals", "services", "domestic_ip", "deferred_direct"))
     roles = mapping(automatic["roles"], f"{path}.roles", ("proxy", "media", "games", "domestic_ip"), ("apple",))
     groups = [text(roles[role], f"{path}.roles.{role}") for role in ("proxy", "media", "games", "apple")
               if role in roles]
-    require(len(set(groups)) == len(groups) and not (set(groups) & {"DIRECT", "REJECT", "REJECT-DROP", "PASS"}),
-            f"{path}.roles", "proxy roles need distinct non-builtin group names")
+    reserved = {"DIRECT", "REJECT", "REJECT-DROP", "PASS", "ChatGPT", "Gemini"}
+    require(len(set(groups)) == len(groups) and not (set(groups) & reserved),
+            f"{path}.roles", "ordinary proxy roles cannot target built-in or strict AI groups")
     require(roles.get("apple") not in {"COMPATIBLE", "GLOBAL"},
             f"{path}.roles.apple", "expected a non-builtin group name")
     proxy_targets = {roles["proxy"], *([roles["apple"]] if "apple" in roles else [])}
@@ -227,6 +236,8 @@ def validate_automation(automatic, refs):
                 f"{path}.proxy", f"unexpected route for {name}")
     services = automatic.get("services", {})
     require(isinstance(services, dict), f"{path}.services", "expected a mapping")
+    require(not (set(automatic.get("proxy", [])) & services.keys()), f"{path}.services",
+            "a provider cannot use both general proxy and service domain-root allowances")
     for name, roots in services.items():
         require(refs.get(name) in groups[1:], f"{path}.services.{name}", "provider must route to a service role")
         for root in sequence(roots, f"{path}.services.{name}"):
@@ -244,23 +255,30 @@ def validate_automation(automatic, refs):
 
 def validate_probes(probes, targets, refs, automatic):
     mapping(probes, "probes", ("baseline", "converged", "guards", "geo"))
-    guards = mapping(probes["guards"], "guards", ("openai_suffixes", "domestic_anchors", "direct_ports"))
-    guards = [mapping(guards[guard], f"guards.{guard}", ("provider", "domains") if guard != "direct_ports"
-                      else ("provider",)) for guard in ("openai_suffixes", "domestic_anchors", "direct_ports")]
-    openai, domestic, ports = guards
-    protected = [text(guard["provider"], "guards.provider") for guard in guards]
-    require(len(set(protected)) == 3 and all(name in refs for name in protected),
+    keys = ("openai_suffixes", "domestic_anchors", "direct_ports")
+    guards = mapping(probes["guards"], "guards", keys, ("gemini_suffixes",))
+    protected = {}
+    for name, guard in guards.items():
+        fields = ("provider",) if name == "direct_ports" else ("provider", "domains")
+        mapping(guard, f"guards.{name}", fields)
+        protected[name] = text(guard["provider"], f"guards.{name}.provider")
+        if "domains" in fields:
+            for domain in sequence(guard["domains"], f"guards.{name}.domains"):
+                text(domain, f"guards.{name}.domains", DOMAIN)
+    require(len(set(protected.values())) == len(protected) and all(name in refs for name in protected.values()),
             "guards.provider", "expected distinct declared providers")
-    require(not (set(protected) & (set(automatic.get("proxy", [])) | set(automatic.get("services", {})))),
+    require(not (set(protected.values()) & (set(automatic.get("proxy", [])) | set(automatic.get("services", {})))),
             "guards.provider", "protected providers cannot use automatic proxy or service allowances")
-    require(refs[protected[0]] not in {"DIRECT", *[automatic["roles"][role]
+    require(refs[protected["openai_suffixes"]] not in {"DIRECT", "Gemini", *[automatic["roles"][role]
                 for role in ("proxy", "media", "games", "apple") if role in automatic["roles"]]},
             "guards.openai_suffixes.provider", "provider must retain its dedicated policy")
-    require(all(refs[name] == "DIRECT" for name in protected[1:]),
+    if "gemini_suffixes" in protected:
+        require(refs[protected["gemini_suffixes"]] == "Gemini" and bool(guards["gemini_suffixes"]["domains"]),
+                "guards.gemini_suffixes", "expected domains and a dedicated Gemini provider")
+    elif "Gemini" in targets and os.environ.get("RULES_FORMAL_READBACK") == "1":
+        raise ValueError("guards.gemini_suffixes: required for the formal Gemini policy")
+    require(all(refs[protected[key]] == "DIRECT" for key in ("domestic_anchors", "direct_ports")),
             "guards.provider", "domestic and mixed-direct guards must cover DIRECT providers")
-    for guard, name in ((openai, "openai_suffixes"), (domestic, "domestic_anchors")):
-        for domain in sequence(guard["domains"], f"guards.{name}.domains"):
-            text(domain, f"guards.{name}.domains", DOMAIN)
 
     geo = mapping(probes["geo"], "geo", ("rules", "probes"))
     geo_targets, _ = route_layout((("rules", geo["rules"]),), {}, "geo")
@@ -307,6 +325,8 @@ def load(root):
     try:
         targets, refs = route_layout((("early_rules", policy["early_rules"]), ("household-rules.yaml", household),
                                       ("rules", policy["rules"])), policy["providers"], "rules")
+        if os.environ.get("RULES_FORMAL_READBACK") == "1":
+            validate_publication_targets(targets)
         automatic = policy["automatic_updates"]
         validate_automation(automatic, refs)
     except ValueError as error:

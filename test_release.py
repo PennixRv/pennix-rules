@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from copy import deepcopy
 from datetime import datetime, timezone
+from email.message import Message
 from http.client import IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
@@ -88,6 +89,8 @@ class RuleChangeTests(unittest.TestCase):
                      "services": {"apple-tv": ["tv.example"]}}
         refs = {"apple": "Apple", "apple-tv": "Apple", "domestic-ip": "DIRECT"}
         configuration.validate_automation(automatic, refs)
+        with self.assertRaisesRegex(ValueError, "both general proxy and service"):
+            configuration.validate_automation(automatic | {"proxy": ["apple", "apple-tv"]}, refs)
         for bad in ("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL",
                     ROLES["proxy"], ROLES["media"]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -155,6 +158,33 @@ class RuleChangeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"suffix coverage lost: ai\.example"):
             verify_release.check_policy(providers, profile["rules"], guards)
 
+    def test_formal_gemini_guard_cannot_be_replaced_by_ordinary_scope(self):
+        automatic = {"roles": ROLES}
+        refs = {"ai": "ChatGPT", "gemini": "Gemini", "local": "DIRECT", "mixed": "DIRECT", "domestic-ip": "DIRECT"}
+        targets = set(refs.values())
+        probes = {
+            "guards": {"openai_suffixes": {"provider": "ai", "domains": ["ai.example"]},
+                       "gemini_suffixes": {"provider": "gemini", "domains": ["gemini.example"]},
+                       "domestic_anchors": {"provider": "local", "domains": ["local.example"]},
+                       "direct_ports": {"provider": "mixed"}},
+            "baseline": {"ai.example": ["RuleSet(ai)", "ChatGPT"]},
+            "converged": {"gemini.example": ["RuleSet(gemini)", "Gemini"]},
+            "geo": {"rules": ["MATCH,TEST"],
+                    "probes": {"site.example": ["GeoSite(example)", "TEST"],
+                               "[2001:db8::1]": ["GeoIP(test)", "TEST"],
+                               "[2001:db8::2]": ["IPASN(123)", "TEST"],
+                               "otherwise.example": ["Match", "TEST"]}},
+        }
+        with patch.dict("os.environ", {"RULES_FORMAL_READBACK": "1"}):
+            configuration.validate_probes(probes, targets, refs, automatic)
+            missing = deepcopy(probes)
+            del missing["guards"]["gemini_suffixes"]
+            with self.assertRaisesRegex(ValueError, "required for the formal Gemini policy"):
+                configuration.validate_probes(missing, targets, refs, automatic)
+            forbidden = automatic | {"roles": automatic["roles"] | {"media": "Gemini"}}
+            with self.assertRaisesRegex(ValueError, "cannot target built-in or strict AI groups"):
+                configuration.validate_automation(forbidden, refs)
+
     def test_automatic_policy_matches_only_confirmed_directions(self):
         old = bundle(ordinary=["DOMAIN,keep.example", "DOMAIN,old.example"],
                      media=["DOMAIN,keep.media.example"], protected=["DOMAIN,important.example"])
@@ -199,6 +229,17 @@ class RuleChangeTests(unittest.TestCase):
         result = rule_changes.compare(old, new, automatic={"roles": ROLES, "proxy": ["ordinary"]})
         self.assertEqual(result[0]["status"], "conditional")
         self.assertEqual(result[0]["samples"], ["new.example"])
+
+    def test_same_as_fallback_ip_rule_is_still_an_explicit_competitor(self):
+        old = bundle(ordinary=["DOMAIN,old.example"], direct=["IP-CIDR,192.0.2.0/24,no-resolve"])
+        old["rules"] = ["RULE-SET,ordinary,🛡️ 默认代理", "RULE-SET,direct,DIRECT,no-resolve", "MATCH,DIRECT"]
+        new = deepcopy(old)
+        new["rule-providers"]["ordinary"]["payload"].append("DOMAIN,new.example")
+        policy = {"roles": ROLES, "proxy": ["ordinary"]}
+        self.assertEqual(rule_changes.compare(old, new, automatic=policy)[0]["status"], "conditional")
+        old["rules"].pop(1)
+        new["rules"].pop(1)
+        self.assertEqual(rule_changes.compare(old, new, automatic=policy)[0]["status"], "allowed")
 
 
 class ReleaseTests(unittest.TestCase):
@@ -281,6 +322,10 @@ class ReleaseTests(unittest.TestCase):
                 release.stage(self.settings(), {})
             with self.assertRaisesRegex(ValueError, "explicit promotion"):
                 release.run("publish", None, {}, {}, {"base": "", "bundle": {}})
+            reviewed = {"base": "", "bundle": {}, "sources": {"origin": ["owner/source", "a" * 40]}}
+            settings = self.settings({"sources": {"origin": ["owner/source", "main"]}})
+            with self.assertRaisesRegex(release.ReviewRequired, "verified redistribution license"):
+                release.stage(settings, {}, reviewed)
             update.assert_not_called()
 
     def test_scheduled_same_input_checks_public_once_per_day(self):
@@ -304,6 +349,65 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue(report["skipped_build"])
             self.assertEqual(report["retained_providers"], {"one": []})
 
+    def test_pending_source_review_still_checks_current_public_batch(self):
+        old = "20261126T000001000000Z"
+        public = self.setup_release(old, "")
+        release.point("current", old)
+        report = {"slot": "2026-11-26T05:30"}
+        with (patch.object(release, "automatic_inputs", side_effect=release.ReviewRequired("different source")),
+              patch.object(release, "check_public") as check, patch.object(release, "stage") as stage,
+              self.assertRaises(release.ReviewRequired)):
+            release.run("publish", None, self.settings(), report)
+        check.assert_called_once_with(public)
+        stage.assert_not_called()
+        self.assertEqual(report["public_check_day"], "2026-11-26")
+
+    def test_formal_readback_does_not_use_internal_default(self):
+        with (patch.dict("os.environ", {"RULES_FORMAL_READBACK": "1"}),
+              patch.object(release, "ORIGIN", "http://origin:8081/active"),
+              patch.object(release, "request") as fetch,
+              self.assertRaisesRegex(ValueError, "requires an explicit HTTPS origin")):
+            release.check_public(release.STATE)
+        fetch.assert_not_called()
+
+    def test_formal_geo_readback_checks_attribution_in_the_same_response(self):
+        public = self.setup_release("20261126T000001000000Z", "")
+        geo = geo_metadata()
+
+        def fetch(url, *, formal):
+            self.assertTrue(formal)
+            name = url.rsplit("/", 1)[1]
+            headers = Message()
+            if name in geo:
+                record = geo[name]
+                source = ({
+                    "Country.mmdb": "https://db-ip.com/db/download/ip-to-country-lite",
+                    "ASN.mmdb": "https://db-ip.com/db/download/ip-to-asn-lite",
+                }.get(name) or "https://github.com/" + record["source"])
+                headers["Link"] = f'<{source}>; rel="via"'
+                if name != "Country.mmdb" or valid:
+                    headers["X-Geo-Attribution"] = "Fixture source attribution (https://db-ip.com)"
+                if name != "GeoSite.dat":
+                    license_path = "by-sa" if name == "GeoIP.dat" else "by"
+                    headers["Link"] = f'<https://creativecommons.org/licenses/{license_path}/4.0/>; rel="license"'
+            file = "rules/mihomo/" + name if name.endswith(".yaml") else name
+            return (public / file).read_bytes(), headers
+
+        with (patch.dict("os.environ", {"RULES_FORMAL_READBACK": "1"}),
+              patch.object(release, "ORIGIN", "https://geo.example"),
+              patch.object(release, "request", side_effect=fetch)):
+            valid = True
+            release.check_public(public)
+            valid = False
+            with self.assertRaisesRegex(ValueError, "attribution differs.*Country.mmdb"):
+                release.check_public(public)
+
+    def test_formal_rule_targets_allow_plain_groups_and_builtins_only(self):
+        configuration.validate_publication_targets({"ChatGPT", "默认代理", "Apple", "REJECT-DROP"})
+        for invalid in ("🤖 ChatGPT", "代理·下载", "Claude"):
+            with self.subTest(target=invalid), self.assertRaisesRegex(ValueError, "plain policy group name"):
+                configuration.validate_publication_targets({invalid})
+
     def test_partial_candidate_freezes_only_affected_provider(self):
         import yaml
 
@@ -311,11 +415,12 @@ class ReleaseTests(unittest.TestCase):
         public = self.setup_release(old, "")
         release.point("current", old)
         rules = ["RULE-SET,ordinary,🛡️ 默认代理", "RULE-SET,closed,DIRECT",
-                 "RULE-SET,lower,🎬 媒体", "MATCH,fallback"]
+                 "RULE-SET,lower,🎬 媒体", "RULE-SET,ai,ChatGPT", "MATCH,fallback"]
         before = {"rule-providers": {
             "ordinary": release.read_provider(b"payload: ['DOMAIN,ordinary.example']"),
             "closed": release.read_provider(b"payload: ['DOMAIN,closed.example']"),
             "lower": release.read_provider(b"payload: ['DOMAIN,lower.example']"),
+            "ai": release.read_provider(b"payload: ['DOMAIN-SUFFIX,ai.example']"),
         }, "rules": rules}
         rule_files = public / "rules/mihomo"
         rule_files.mkdir(parents=True)
@@ -336,6 +441,8 @@ class ReleaseTests(unittest.TestCase):
                 return b"payload: ['DOMAIN,ordinary.example','DOMAIN,added.example']"
             if "closed.yaml" in url:
                 return b"payload: ['DOMAIN,closed.example','DOMAIN,unknown.example']"
+            if "ai.yaml" in url:
+                return b"payload: ['DOMAIN,ai.example']"
             return b"payload: ['DOMAIN,lower.example','DOMAIN,unknown.example']"
         def geo(definitions, target, *args):
             for file in public.glob("*.dat"):
@@ -351,9 +458,16 @@ class ReleaseTests(unittest.TestCase):
             patch.object(verify_release, "check_core"),
         ):
             report = {}
-            new_id = release.stage(self.settings(policy, rules[:1]), report)
+            settings = self.settings(policy, rules[:1])
+            settings.probes["guards"] = {
+                "openai_suffixes": {"provider": "ai", "domains": ["ai.example"]},
+                "domestic_anchors": {"provider": "closed", "domains": ["closed.example"]},
+                "direct_ports": {"provider": "lower"},
+            }
+            new_id = release.stage(settings, report)
         result = release.RELEASES / new_id
-        self.assertEqual(set(report["retained_providers"]), {"closed", "lower"})
+        self.assertEqual(set(report["retained_providers"]), {"closed", "lower", "ai"})
+        self.assertEqual(set(report["protection_failures"]), {"ai"})
         self.assertEqual({change["candidate_provider"] for change in report["reviewed_out"]}, {"closed", "lower"})
         self.assertEqual((result / "public/rules/mihomo/closed.yaml").read_bytes(),
                          (rule_files / "closed.yaml").read_bytes())
@@ -361,6 +475,23 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("a" * 40, manifest["rule_inputs"]["closed"]["sources"][0]["url"])
         self.assertIn("a" * 40, manifest["rule_inputs"]["lower"]["sources"][0]["url"])
         self.assertIn("b" * 40, manifest["rule_inputs"]["ordinary"]["sources"][0]["url"])
+
+    def test_retained_provider_pins_both_directions_of_its_reference_graph(self):
+        def inputs(version):
+            return {name: {"id": name, "sources": sources} for name, sources in (
+                ("a", [{"ref": "b"}]),
+                ("b", [{"url": f"https://raw.githubusercontent.com/owner/repo/{version}/b"}]),
+                ("c", [{"url": f"https://raw.githubusercontent.com/owner/repo/{version}/c"}]),
+                ("d", [{"ref": "a"}]),
+            )}
+
+        previous, candidate = inputs("a" * 40), inputs("b" * 40)
+        held = {"a", "b", "d"}
+        self.assertEqual(release.dependent_providers({"a"}, candidate), held)
+        self.assertEqual(release.dependent_providers({"b"}, candidate), held)
+        reviewed = release.fixed_provider_versions(list(candidate.values()),
+                                                  {name: previous[name] for name in held})
+        self.assertEqual({rule["id"]: rule for rule in reviewed}, previous | {"c": candidate["c"]})
 
     def test_native_config_operations_cover_add_remove_and_reorder(self):
         wanted = [self.rule | {"id": "new"}, self.rule]
@@ -436,6 +567,22 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release, "local_config_versions", return_value=self.settings().versions):
             with self.assertRaisesRegex(RuntimeError, "different current batch"):
                 release.run("promote", candidate, self.settings(), {})
+        self.assertEqual(release.current(), old)
+
+    def test_promotion_rejects_asset_changed_after_stage(self):
+        old = "20261126T000001000000Z"
+        candidate = "20261126T000002000000Z"
+        self.setup_release(old, "")
+        staged = self.setup_release(candidate, old)
+        release.point("current", old)
+        manifest = staged.parent / "manifest.json"
+        metadata = json.loads(manifest.read_bytes())
+        release.write_json(manifest, metadata | {"assets": release.release_assets(staged.parent, metadata["files"])})
+        (staged / "GeoIP.dat").write_bytes(b"unexpected staged edit")
+        with (patch.object(release, "check_public") as check,
+              self.assertRaisesRegex(RuntimeError, "assets differ")):
+            release.publish(candidate, {})
+        check.assert_not_called()
         self.assertEqual(release.current(), old)
 
     def setup_release(self, version, base):

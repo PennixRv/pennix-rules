@@ -1,6 +1,7 @@
 baseline:
   home.example: [Domain, DIRECT]
   ai.example: [RuleSet(ai-example), AI]
+  gemini.example: [RuleSet(gemini-example), Gemini]
 
 converged:
   local.example: [RuleSet(local-example), DIRECT]
@@ -9,6 +10,7 @@ converged:
 
 guards:
   openai_suffixes: {provider: ai-example, domains: [ai.example]}
+  gemini_suffixes: {provider: gemini-example, domains: [gemini.example]}
   domestic_anchors: {provider: local-example, domains: [local.example]}
   direct_ports: {provider: mixed-example}
 
