@@ -3,7 +3,7 @@ name: pennix-rules
 services:
   prm:
     container_name: ${COMPOSE_PROJECT_NAME}-prm
-    image: ghcr.io/fl0w1nd/prm:0.1.4@sha256:81669f76c4aaa502d4e3b44616fb99f7925aa8e2ff25e8dd00c8f50899130a55
+    image: ghcr.io/fl0w1nd/prm:0.1.4
     restart: unless-stopped
     environment:
       PRM_ADMIN_TOKEN: ${PRM_ADMIN_TOKEN:?required}
