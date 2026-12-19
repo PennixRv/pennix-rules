@@ -4,7 +4,7 @@
 
 ## 部署
 
-1. 将 `compose.env.example` 复制为权限为 `0600` 的 `.env`，填入自有镜像版本或摘要、部署目录、发布进程的 UID/GID、PRM 凭据和静态源站地址。生产下载入口在反代端使用 HTTPS。
+1. 在 `docker-compose.yml` 同目录将 `compose.env.example` 复制为权限为 `0600` 的 `.env`，填入镜像、部署路径、UID/GID、PRM 凭据和不冲突的网桥子网。生产设置 `RULES_HOST`、`PUBLISHER_INGRESS_IP`，使发布器通过反代局域网地址回读原 HTTPS 域名；本地合成验证可使用示例保留值并保持正式回读关闭。
 2. 在私有配置目录提供 `sources.yaml`、`household-rules.yaml` 和 `probes.yaml`，结构参见 [examples](examples)。`sources.yaml` 声明规则上游、规则集、路由顺序、四库来源和自动更新策略。`household-rules.yaml` 是家庭增补规则。`probes.yaml` 的 `baseline`、`converged` 是路由探针，`guards` 声明必需的规则保护及作用范围，`geo` 声明四库用例。探针按域名或地址填写 `[Mihomo 匹配说明, 策略组]`。
 3. 准备独立的 PRM 数据和发布状态目录，让发布进程可读写状态、只读配置。由现有部署迁移时保留 `state/current` 和 `.publish.lock` 的消费者路径。静态源站用同一 UID/GID 只读挂载状态。
 4. 运行以下命令。空白 PRM 数据目录可由具备该目录写权限的维护者运行 `python3 -m prm_release seed --prm-data <现有PRM数据目录>` 初始化；已有数据继续按原配置或通过 `adopt-config` 核对后登记。不要将 PRM 数据路径挂进常驻发布器。
