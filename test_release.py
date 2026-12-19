@@ -346,8 +346,25 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(release.run("publish", None, self.settings(), report), "unchanged")
             check.assert_called_once_with(public)
             stage.assert_not_called()
+            self.assertEqual(report["public_readback_batch"], old)
             self.assertTrue(report["skipped_build"])
             self.assertEqual(report["retained_providers"], {"one": []})
+
+    def test_same_day_memoized_check_does_not_claim_fresh_public_readback(self):
+        current = "20261126T000001000000Z"
+        self.setup_release(current, "")
+        release.point("current", current)
+        snapshot = {"sources": {}, "geo": {}, "local_config": {}}
+        release.write_json(release.STATE / "last-scheduled.json", {
+            "status": "unchanged", "current_release": current, "input_snapshot": snapshot,
+            "public_check_day": "2026-11-26", "public_readback_batch": current,
+        })
+        report = {"slot": "2026-11-26T08:30"}
+        with (patch.object(release, "automatic_inputs", return_value=snapshot),
+              patch.object(release, "check_public") as check):
+            self.assertEqual(release.run("publish", None, self.settings(), report), "unchanged")
+        check.assert_not_called()
+        self.assertNotIn("public_readback_batch", report)
 
     def test_pending_source_review_still_checks_current_public_batch(self):
         old = "20261126T000001000000Z"

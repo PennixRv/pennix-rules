@@ -880,7 +880,9 @@ def run(action, version, settings, report, reviewed=None):
             check_configuration_version(settings.versions)
             if "assets" not in metadata and metadata.get("base") == current():
                 raise RuntimeError("Candidate has no verified asset inventory; stage a new candidate")
-        return publish(version, settings.probes, rollback=action == "rollback")
+        status = publish(version, settings.probes, rollback=action == "rollback")
+        report["public_readback_batch"] = current()
+        return status
     if action == "adopt-config":
         policy = settings.policy
         observed = api("config")["config"]
@@ -897,6 +899,7 @@ def run(action, version, settings, report, reviewed=None):
             previous = json.loads(last_scheduled.read_bytes()) if last_scheduled.exists() else {}
             if previous.get("public_check_day") != slot[:10] or previous.get("current_release") != base:
                 check_public(prior / "public")
+                report["public_readback_batch"] = base
             report["public_check_day"] = slot[:10]
         report["input_snapshot"] = automatic_inputs(settings, report, metadata)
         if slot:
@@ -920,6 +923,7 @@ def run(action, version, settings, report, reviewed=None):
     if action != "publish":
         return "staged"
     status = publish(candidate, settings.probes)
+    report["public_readback_batch"] = current()
     if report.get("slot"):
         report["public_check_day"] = report["slot"][:10]
     return status
