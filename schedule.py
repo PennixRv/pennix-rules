@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from http.client import IncompleteRead
+import fcntl
 import os
 from pathlib import Path
 import signal
@@ -7,14 +8,13 @@ import subprocess
 import sys
 from threading import Event
 from urllib.error import URLError
-from zoneinfo import ZoneInfo
 
 from configuration import schedule_settings
 import prm_release
 
 
-MARKER_ZONE = ZoneInfo("Asia/Shanghai")
-SLOT_FORMAT = "%Y-%m-%dT%H:%M"
+MARKER_ZONE = prm_release.MARKER_ZONE
+SLOT_FORMAT = prm_release.SLOT_FORMAT
 
 
 def due_slot(now, zone, slots):
@@ -85,9 +85,9 @@ def main():
                 prm_release.write_json(state / "last-scheduled-timeout.json",
                                        {"slot": slot_text, "status": "timeout_unconfirmed",
                                         "recorded_at": datetime.now(timezone.utc).isoformat()})
-            pending = marker.with_suffix(".scheduled-slot.tmp")
-            pending.write_text(recorded + "\n")
-            pending.replace(marker)
+            with (state / ".publish.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                prm_release.advance_slot(state, recorded)
         stop.wait(15)
 
 

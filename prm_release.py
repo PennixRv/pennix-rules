@@ -16,6 +16,7 @@ from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -28,6 +29,8 @@ BASE = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("RULES_STATE", BASE / "state"))
 RELEASES = STATE / "releases"
 POLICY_DIR = Path(os.environ.get("RULES_CONFIG", BASE))
+MARKER_ZONE = ZoneInfo("Asia/Shanghai")
+SLOT_FORMAT = "%Y-%m-%dT%H:%M"
 GEO_FILES = configuration.GEO_FILES
 CLIENTS = [{"id": "mihomo", "name": "Mihomo", "template": "mihomo-yaml"}]
 GEO_FIELDS = ("geosite", "geoip", "mmdb", "asn")
@@ -132,6 +135,18 @@ def write_json(path, data):
     staged = path.with_suffix(".new")
     staged.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     staged.replace(path)
+
+
+def advance_slot(state, value):
+    """Advance the existing marker while the caller holds the publication lock."""
+    marker = state / ".scheduled-slot"
+    prior = marker.read_text().strip() if marker.exists() else ""
+    if prior:
+        datetime.strptime(prior, SLOT_FORMAT)
+    if value > prior:
+        staged = marker.with_suffix(".scheduled-slot.tmp")
+        staged.write_text(value + "\n")
+        staged.replace(marker)
 
 
 def unpinned(rules):
@@ -452,7 +467,37 @@ def release_assets(release, files):
             for name in ("rules.yaml", *(f"public/{file}" for file in files))}
 
 
-def recover():
+def finish_report(report):
+    report["finished"] = datetime.now(timezone.utc).isoformat()
+    report["current_release"] = current()
+    write_json(STATE / "last-check.json", report)
+    if report.get("slot"):
+        write_json(STATE / "last-scheduled.json", report)
+    if report.get("status") in {"published", "unchanged", "rolled-back"}:
+        write_json(STATE / "last-success.json", report)
+
+
+def settle_pending(pending, record, readback, status, report=None):
+    result = dict(record.get("report") or {"action": "reconcile", "initial_release": record["old"]})
+    result.update(candidate=record["version"], status=status, settled_candidate=record["version"])
+    result.pop("public_readback_batch", None)
+    result.pop("public_check_day", None)
+    if readback:
+        result["public_readback_batch"] = readback
+        if result.get("slot"):
+            result["public_check_day"] = result["slot"][:10]
+    if status == "failed":
+        result["detail"] = "Candidate readback failed; publication was reverted"
+    finish_report(result)
+    if result.get("slot_marker"):
+        advance_slot(STATE, result["slot_marker"])
+    pending.unlink()
+    if report is not None:
+        report.clear()
+        report.update(result)
+
+
+def recover(report=None):
     pending = STATE / "pending.json"
     if not pending.exists():
         return
@@ -463,10 +508,12 @@ def recover():
     live = current()
     if live not in (old, version, fallback):
         raise RuntimeError("NAS points to an unknown release")
-    if live == version:
+    if live == version and not record.get("reverting"):
         try:
             check_public(RELEASES / version / "public")
         except (OSError, RuntimeError, ValueError, IncompleteRead):
+            record["reverting"] = True
+            write_json(pending, record)
             if fallback:
                 release_files(RELEASES / fallback)
             point("current", fallback)
@@ -474,14 +521,22 @@ def recover():
                 point("previous", "")
             if fallback:
                 check_public(RELEASES / fallback / "public")
-            pending.unlink()
+            settle_pending(pending, record, fallback, "failed", report)
             raise
         point("previous", previous)
-    elif live:
+        status = "rolled-back" if record.get("report", {}).get("action") == "rollback" else "published"
+        settle_pending(pending, record, version, status, report)
+        return
+    if record.get("reverting") and live == version:
+        if fallback:
+            release_files(RELEASES / fallback)
+        point("current", fallback)
+        live = fallback
+    if live:
         check_public(RELEASES / live / "public")
-        if live != old:
-            point("previous", "")
-    pending.unlink()
+    if live != old:
+        point("previous", "")
+    settle_pending(pending, record, live, "failed" if record.get("reverting") else "interrupted", report)
 
 
 def stage(config, report, reviewed=None):
@@ -821,7 +876,7 @@ def build_release(settings, report, release, reviewed=None):
     write_json(release / "manifest.json", metadata)
 
 
-def publish(version, probes, rollback=False):
+def publish(version, probes, rollback=False, *, report=None):
     old = current()
     release = RELEASES / version
     metadata = json.loads((release / "manifest.json").read_text())
@@ -829,11 +884,11 @@ def publish(version, probes, rollback=False):
     if "assets" in metadata and release_assets(release, files) != metadata["assets"]:
         raise RuntimeError("Staged rule assets differ from the verified candidate")
     public = release / "public"
-    if not rollback and metadata.get("base") != old:
-        raise RuntimeError("Staged release was verified against a different current batch")
     if version == old:
         check_public(public)
         return "unchanged"
+    if not rollback and metadata.get("base") != old:
+        raise RuntimeError("Staged release was verified against a different current batch")
     if old:
         previous = RELEASES / old
         old_manifest = json.loads((previous / "manifest.json").read_text())
@@ -847,9 +902,12 @@ def publish(version, probes, rollback=False):
                 shutil.rmtree(release)
             return "unchanged"
     fallback = migration_fallback(old, version, probes) if old else ""
-    write_json(STATE / "pending.json", {"old": old, "version": version, "fallback": fallback, "previous": fallback})
+    record = {"old": old, "version": version, "fallback": fallback, "previous": fallback}
+    if report is not None:
+        record["report"] = report
+    write_json(STATE / "pending.json", record)
     point("current", version)
-    recover()
+    recover(report)
     keep = {current()}
     previous_link = STATE / "previous"
     if previous_link.is_symlink():
@@ -880,7 +938,7 @@ def run(action, version, settings, report, reviewed=None):
             check_configuration_version(settings.versions)
             if "assets" not in metadata and metadata.get("base") == current():
                 raise RuntimeError("Candidate has no verified asset inventory; stage a new candidate")
-        status = publish(version, settings.probes, rollback=action == "rollback")
+        status = publish(version, settings.probes, rollback=action == "rollback", report=report)
         report["public_readback_batch"] = current()
         return status
     if action == "adopt-config":
@@ -922,7 +980,7 @@ def run(action, version, settings, report, reviewed=None):
         raise
     if action != "publish":
         return "staged"
-    status = publish(candidate, settings.probes)
+    status = publish(candidate, settings.probes, report=report)
     report["public_readback_batch"] = current()
     if report.get("slot"):
         report["public_check_day"] = report["slot"][:10]
@@ -974,6 +1032,9 @@ def main():
                   "initial_release": current()}
         if args.slot:
             report["slot"] = args.slot
+            _, zone, _ = configuration.schedule_settings(os.environ)
+            slot = datetime.strptime(args.slot, SLOT_FORMAT).replace(tzinfo=zone)
+            report["slot_marker"] = slot.astimezone(MARKER_ZONE).strftime(SLOT_FORMAT)
         try:
             check_configuration_version(settings.versions)
             reviewed = yaml.safe_load(args.reviewed.read_bytes()) if args.reviewed else None
@@ -986,6 +1047,7 @@ def main():
             if (
                 args.action == "publish"
                 and report["initial_release"]
+                and "settled_candidate" not in report
                 and current() == report["initial_release"]
                 and not (STATE / "pending.json").exists()
                 and transient_network_error(exc)
@@ -994,13 +1056,8 @@ def main():
                 raise SystemExit(TEMPORARY_FAILURE) from exc
             raise
         finally:
-            report["finished"] = datetime.now(timezone.utc).isoformat()
-            report["current_release"] = current()
-            write_json(STATE / "last-check.json", report)
-            if args.slot:
-                write_json(STATE / "last-scheduled.json", report)
-            if report.get("status") in {"published", "unchanged", "rolled-back"}:
-                write_json(STATE / "last-success.json", report)
+            if "settled_candidate" not in report:
+                finish_report(report)
             print("Rule release:", report.get("status", "interrupted"),
                   report.get("candidate", "-"), "current", report["current_release"], flush=True)
 
