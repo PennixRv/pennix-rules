@@ -653,6 +653,48 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((release.STATE / "previous").readlink().name, old)
         self.assertFalse(pending.exists())
 
+    def test_reconcile_keeps_receipt_and_slot_across_interrupted_settlement(self):
+        old = "20261126T000001000000Z"
+        candidate = "20261126T000002000000Z"
+        self.setup_release(old, "")
+        public = self.setup_release(candidate, old)
+        release.point("current", candidate)
+        pending = release.STATE / "pending.json"
+        slot = "2026-11-26T08:00"
+        report = {"action": "publish", "slot": slot, "slot_marker": slot, "initial_release": old}
+        release.write_json(pending, {"old": old, "version": candidate, "report": report})
+        advance = release.advance_slot
+        with (
+            patch.object(release, "check_public") as check,
+            patch.object(release, "advance_slot", side_effect=OSError("interrupted before marker")),
+        ):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                release.recover()
+            check.assert_called_once_with(public)
+        self.assertTrue(pending.exists())
+        with patch.object(release, "check_public") as check:
+            release.recover()
+            check.assert_called_once_with(public)
+            check.reset_mock()
+            release.recover()
+            check.assert_not_called()
+        marker = release.STATE / ".scheduled-slot"
+        advance(release.STATE, "2026-11-26T07:00")
+        self.assertEqual(marker.read_text().strip(), slot)
+        self.assertFalse(pending.exists())
+        for filename in ("last-check.json", "last-scheduled.json", "last-success.json"):
+            saved = json.loads((release.STATE / filename).read_bytes())
+            self.assertEqual((saved["status"], saved["public_readback_batch"], saved["slot"]),
+                             ("published", candidate, slot))
+        manifest = public.parent / "manifest.json"
+        release.write_json(manifest, json.loads(manifest.read_bytes()) | {"local_config": self.settings().versions})
+        with (
+            patch.object(release, "local_config_versions", return_value=self.settings().versions),
+            patch.object(release, "check_public") as check,
+        ):
+            self.assertEqual(release.run("promote", candidate, self.settings(), {}), "unchanged")
+            check.assert_called_once_with(public)
+
     def test_unknown_nas_pointer_preserves_pending_record(self):
         old = "20261126T000001000000Z"
         candidate = "20261126T000002000000Z"
