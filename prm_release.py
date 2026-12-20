@@ -495,6 +495,7 @@ def settle_pending(pending, record, readback, status, report=None):
     if report is not None:
         report.clear()
         report.update(result)
+    return result
 
 
 def recover(report=None):
@@ -525,8 +526,7 @@ def recover(report=None):
             raise
         point("previous", previous)
         status = "rolled-back" if record.get("report", {}).get("action") == "rollback" else "published"
-        settle_pending(pending, record, version, status, report)
-        return
+        return settle_pending(pending, record, version, status, report)
     if record.get("reverting") and live == version:
         if fallback:
             release_files(RELEASES / fallback)
@@ -536,7 +536,7 @@ def recover(report=None):
         check_public(RELEASES / live / "public")
     if live != old:
         point("previous", "")
-    settle_pending(pending, record, live, "failed" if record.get("reverting") else "interrupted", report)
+    return settle_pending(pending, record, live, "failed" if record.get("reverting") else "interrupted", report)
 
 
 def stage(config, report, reviewed=None):
@@ -922,7 +922,12 @@ def run(action, version, settings, report, reviewed=None):
     if reviewed is not None and action != "stage":
         raise ValueError("Reviewed rules may only be staged for explicit promotion")
     if action in ("publish", "promote", "rollback"):
-        recover()
+        settled = recover()
+        if action == "publish" and report.get("slot_marker") and settled and (
+                report["slot_marker"] == settled.get("slot_marker")):
+            report.clear()
+            report.update(settled)
+            return settled["status"]
     if action in ("promote", "rollback"):
         report["candidate"] = version
         metadata = json.loads((RELEASES / version / "manifest.json").read_bytes())
