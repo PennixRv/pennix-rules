@@ -14,7 +14,7 @@ from unittest.mock import patch
 import configuration
 import prm_release as release
 import rule_changes
-from schedule import MARKER_ZONE, SLOT_FORMAT, due_slot, publish_slot
+from schedule import MARKER_ZONE, SLOT_FORMAT, due_slot, mark_attempt, publish_slot
 import verify_release
 
 
@@ -41,6 +41,24 @@ def bundle(**entries):
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_attempt_does_not_advance_unsettled_slot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / "pending.json").write_text("{}")
+            mark_attempt(state, "2026-11-26T05:30")
+            self.assertFalse((state / ".scheduled-slot").exists())
+            (state / "pending.json").unlink()
+            mark_attempt(state, "2026-11-26T05:30")
+            self.assertEqual((state / ".scheduled-slot").read_text().strip(), "2026-11-26T05:30")
+
+    def test_publish_returns_same_slot_recovery_without_fetching_or_replaying(self):
+        slot = "2026-11-26T05:30"
+        settled = {"slot_marker": slot, "status": "published", "settled_candidate": "fixture"}
+        report = {"slot_marker": slot, "action": "publish"}
+        with patch.object(release, "recover", return_value=settled):
+            self.assertEqual(release.run("publish", None, None, report), "published")
+        self.assertEqual(report, settled)
+
     def test_transient_failures_retry_once_and_review_does_not(self):
         stop = SimpleNamespace(wait=lambda seconds: False)
         temporary = SimpleNamespace(returncode=release.TEMPORARY_FAILURE)

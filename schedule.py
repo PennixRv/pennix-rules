@@ -47,6 +47,13 @@ def publish_slot(stop, slot):
         print("Retrying transient rule publication failure", flush=True)
 
 
+def mark_attempt(state, recorded):
+    with (state / ".publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not (state / "pending.json").exists():
+            prm_release.advance_slot(state, recorded)
+
+
 def main():
     stop = Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -85,9 +92,7 @@ def main():
                 prm_release.write_json(state / "last-scheduled-timeout.json",
                                        {"slot": slot_text, "status": "timeout_unconfirmed",
                                         "recorded_at": datetime.now(timezone.utc).isoformat()})
-            with (state / ".publish.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                prm_release.advance_slot(state, recorded)
+            mark_attempt(state, recorded)
         stop.wait(15)
 
 
