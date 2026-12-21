@@ -38,6 +38,8 @@ ORIGIN = os.environ.get("RULES_ORIGIN_URL", "http://origin:8081/active").rstrip(
 PRM = os.environ.get("PRM_URL", "http://prm:3001").rstrip("/")
 VERSION = re.compile(r"\d{8}T\d{12}Z")
 TEMPORARY_FAILURE = 75
+# Keep one additional PRM source retry cycle inside the existing scheduler deadline.
+PRM_UPDATE_TIMEOUT = 480
 
 
 class ReviewRequired(RuntimeError):
@@ -204,6 +206,26 @@ def rule_updates(existing, desired):
     return operations
 
 
+def wait_prm_update(job):
+    deadline = monotonic() + PRM_UPDATE_TIMEOUT
+    while (remaining := deadline - monotonic()) > 0:
+        try:
+            active = api("updates/current", timeout=min(5, remaining))
+            if active is None and (remaining := deadline - monotonic()) > 0:
+                record = api(f"updates/{job}", timeout=min(5, remaining))
+                if record["id"] != job or not record.get("finished_at"):
+                    raise RuntimeError(f"PRM update {job} has no confirmed terminal record")
+                return record
+            if active is not None and active["id"] != job:
+                raise RuntimeError(f"Another PRM update displaced {job}")
+        except (OSError, IncompleteRead) as exc:
+            if not transient_network_error(exc):
+                raise
+        if (remaining := deadline - monotonic()) > 0:
+            sleep(min(2, remaining))
+    raise RuntimeError(f"PRM update {job} has no confirmed result within {PRM_UPDATE_TIMEOUT} seconds")
+
+
 def update(policy, report, versions=None, *, resolved=None):
     if versions is None:
         versions = sources(policy)
@@ -238,14 +260,12 @@ def update(policy, report, versions=None, *, resolved=None):
         raise RuntimeError("PRM effective rules did not match the resolved configuration")
     write_json(STATE / "managed-config.json", expected)
     patch_state.unlink(missing_ok=True)
+    # The POST may take effect even if the response does not arrive.
+    report["prm_update_status"] = "unconfirmed"
     job = api("updates", {"scope": "all"})["id"]
     report["prm_job"] = job
-    deadline = monotonic() + 420
-    while api("updates/current") is not None:
-        if monotonic() >= deadline:
-            raise RuntimeError("PRM update did not finish")
-        sleep(2)
-    status = api(f"updates/{job}")
+    status = wait_prm_update(job)
+    report["prm_update_status"] = status["status"]
     issues = status["issues"]
     failed = {issue["subject"] for issue in issues if issue["stage"] == "rule"}
     partial = (
@@ -1053,6 +1073,7 @@ def main():
                 args.action == "publish"
                 and report["initial_release"]
                 and "settled_candidate" not in report
+                and report.get("prm_update_status") != "unconfirmed"
                 and current() == report["initial_release"]
                 and not (STATE / "pending.json").exists()
                 and transient_network_error(exc)
