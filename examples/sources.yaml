@@ -22,7 +22,7 @@ providers:
 early_rules: []
 rules:
   - 'RULE-SET,ai-example,AI'
-  - 'RULE-SET,gemini-example,Gemini'
+  - 'RULE-SET,gemini-example,Proxy'
   - 'RULE-SET,local-example,DIRECT'
   - 'RULE-SET,mixed-example,DIRECT'
   - 'RULE-SET,domestic-ip-example,DIRECT,no-resolve'
