@@ -289,6 +289,86 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "configuration drift"):
             release.checked_config(initial | {"rules": [self.rule | {"ops": [{"type": "exclude_kinds"}]}]}, [self.rule])
 
+    def test_prm_consumes_late_partial_result_from_the_original_job(self):
+        now = 0
+        config = {"clients": release.CLIENTS, "rules": [self.rule],
+                  "update": {"schedule": {"mode": "manual"}}}
+        report = {}
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def api(path, body=None, timeout=45):
+            if path == "config":
+                return {"config": config, "version": 1}
+            if path == "updates":
+                self.assertEqual(report["prm_update_status"], "unconfirmed")
+                return {"id": "original"}
+            if path == "updates/current":
+                if "prm_job" not in report or now >= 422:
+                    return None
+                self.assertLessEqual(timeout, 5)
+                if now == 2:
+                    raise ConnectionError("one lost read")
+                return {"id": "original"}
+            self.assertEqual((path, now), ("updates/original", 422))
+            return {"id": "original", "finished_at": "2026-12-21T00:37:20Z", "scope": "all",
+                    "status": "completed_with_errors", "rules_succeeded": 0, "rules_failed": 1,
+                    "issues": [{"stage": "rule", "subject": "ordinary", "message": "source stalled"}]}
+
+        with (
+            patch.object(release, "api", side_effect=api) as calls,
+            patch.object(release, "monotonic", side_effect=lambda: now),
+            patch.object(release, "sleep", side_effect=advance),
+        ):
+            _, _, job = release.update({}, report, {}, resolved=[self.rule])
+        self.assertEqual(job, "original")
+        self.assertEqual(sum(call.args[0] == "updates" for call in calls.call_args_list), 1)
+        self.assertEqual(report["prm_update_status"], "completed_with_errors")
+        self.assertEqual(report["rule_failures"], {"ordinary": ["source stalled"]})
+
+    def test_prm_deadline_and_different_job_do_not_supply_artifacts(self):
+        for seen, ended, message in (
+            ("original", 480, "no confirmed result"),
+            ("another", 0, "displaced"),
+        ):
+            with self.subTest(seen=seen):
+                now = 0
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
+                with (
+                    patch.object(release, "api", return_value={"id": seen}) as api,
+                    patch.object(release, "monotonic", side_effect=lambda: now),
+                    patch.object(release, "sleep", side_effect=advance),
+                    self.assertRaisesRegex(RuntimeError, message),
+                ):
+                    release.wait_prm_update("original")
+                self.assertEqual(now, ended)
+                self.assertEqual({call.args[0] for call in api.call_args_list}, {"updates/current"})
+
+    def test_unknown_prm_start_does_not_authorize_scheduled_replay(self):
+        def lost_response(*args):
+            args[3]["prm_update_status"] = "unconfirmed"
+            raise ConnectionError("update acknowledgement lost")
+
+        with (
+            patch("sys.argv", ["prm_release", "publish"]),
+            patch.object(release.configuration, "load", return_value=self.settings()),
+            patch.object(release, "check_configuration_version"),
+            patch.object(release, "check_readback_origin"),
+            patch.object(release, "current", return_value="active"),
+            patch.object(release, "run", side_effect=lost_response),
+            self.assertRaises(ConnectionError),
+        ):
+            release.main()
+        receipt = json.loads((release.STATE / "last-check.json").read_bytes())
+        self.assertEqual((receipt["status"], receipt["prm_update_status"]), ("failed", "unconfirmed"))
+        self.assertNotIn("retryable", receipt)
+
     def test_reviewed_stage_cannot_hide_extra_rules_or_switch_the_live_batch(self):
         import yaml
 
