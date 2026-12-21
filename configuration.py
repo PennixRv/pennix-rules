@@ -273,8 +273,9 @@ def validate_probes(probes, targets, refs, automatic):
                 for role in ("proxy", "media", "games", "apple") if role in automatic["roles"]]},
             "guards.openai_suffixes.provider", "provider must retain its dedicated policy")
     if "gemini_suffixes" in protected:
-        require(refs[protected["gemini_suffixes"]] == "Gemini" and bool(guards["gemini_suffixes"]["domains"]),
-                "guards.gemini_suffixes", "expected domains and a dedicated Gemini provider")
+        require(refs[protected["gemini_suffixes"]] in {"Gemini", automatic["roles"]["proxy"]}
+                and bool(guards["gemini_suffixes"]["domains"]),
+                "guards.gemini_suffixes", "expected protected Gemini domains routed to Gemini or the default proxy")
     elif "Gemini" in targets and os.environ.get("RULES_FORMAL_READBACK") == "1":
         raise ValueError("guards.gemini_suffixes: required for the formal Gemini policy")
     require(all(refs[protected[key]] == "DIRECT" for key in ("domestic_anchors", "direct_ports")),

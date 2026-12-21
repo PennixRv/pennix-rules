@@ -22,6 +22,8 @@ docker compose exec publisher python3 -m prm_release publish
 
 回执里的 `public_readback_batch` 标记本次实际通过公网回读的批次。当天跳过重复回读时只保留 `public_check_day`，不写 `public_readback_batch`。
 
+Gemini 规则沿用原提供者及受保护后缀。迁移目标时，将该条规则和同一提供者的探针期望改为 `automatic_updates.roles.proxy`，经过审阅后再发布；保留对历史 `Gemini` 目标的读取。新目标发布前，确认订阅写者已能处理不含 Gemini 专组的规则批次。需要接回旧订阅写者时，先恢复旧规则和匹配的探针配置。
+
 发布器按 PRM 作业 ID 等待结果，最多 480 秒。轮询遭遇临时传输错误时只继续读取原作业；请求结果未确认时，回执将 `prm_update_status` 记为 `unconfirmed`，不自动重发更新。PRM 结清且返回可核对的部分失败时，才按下述规则检查能否保留对应旧产物。
 
 日常发布先尝试全部输入。只有能定位到已知集合或旧版可验证的同来源 Geo 输入时，才在重新校验后发布包含这些旧产物的统一批次。私有清单 `rule_inputs` 记录每个实际发布集合的来源，报告同时保留待审差异和保留的输入。`automatic_updates.roles` 将 `proxy`、`media`、`games` 映射到策略组名，将 `domestic_ip` 映射到直连集合名；可选 `apple` 声明独立且非内置的 Apple 策略组，省略时原行为不变。`automatic_updates` 还可声明 `proxy` 集合、`proxy_removals`、`services` 专用域根、`domestic_ip` 和 `deferred_direct` 区间。默认只接受可证明等价的变化。`domestic_ip` 仅允许经上一有效 `Country.mmdb` 整段核对为 `CN` 且由兜底进入直连的新增区间。

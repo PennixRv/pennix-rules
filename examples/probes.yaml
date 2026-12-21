@@ -1,7 +1,7 @@
 baseline:
   home.example: [Domain, DIRECT]
   ai.example: [RuleSet(ai-example), AI]
-  gemini.example: [RuleSet(gemini-example), Gemini]
+  gemini.example: [RuleSet(gemini-example), Proxy]
 
 converged:
   local.example: [RuleSet(local-example), DIRECT]

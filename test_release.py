@@ -202,6 +202,19 @@ class RuleChangeTests(unittest.TestCase):
             forbidden = automatic | {"roles": automatic["roles"] | {"media": "Gemini"}}
             with self.assertRaisesRegex(ValueError, "cannot target built-in or strict AI groups"):
                 configuration.validate_automation(forbidden, refs)
+            default = automatic["roles"]["proxy"]
+            for target in (default, "DIRECT", automatic["roles"]["media"], "ChatGPT"):
+                migrated = refs | {"gemini": target}
+                probes["converged"]["gemini.example"][-1] = target
+                if target == default:
+                    configuration.validate_probes(probes, set(migrated.values()), migrated, automatic)
+                else:
+                    with self.assertRaisesRegex(ValueError, "protected Gemini domains"):
+                        configuration.validate_probes(probes, set(migrated.values()), migrated, automatic)
+            profile = bundle(ai=["DOMAIN-SUFFIX,ai.example"], gemini=["DOMAIN,gemini.example"],
+                             local=["DOMAIN,local.example"], mixed=["DOMAIN,mixed.example"])
+            with self.assertRaisesRegex(ValueError, "Gemini domain suffix coverage lost"):
+                verify_release.check_policy(profile["rule-providers"], profile["rules"], probes["guards"])
 
     def test_automatic_policy_matches_only_confirmed_directions(self):
         old = bundle(ordinary=["DOMAIN,keep.example", "DOMAIN,old.example"],
