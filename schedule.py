@@ -39,6 +39,8 @@ def publish_slot(stop, slot):
         print(f"Scheduled publication exited with status {result.returncode}", flush=True)
         if result.returncode != prm_release.TEMPORARY_FAILURE or attempt == 1 or stop.wait(30):
             return
+        if (prm_release.STATE / "pending-prm-config.json").exists():
+            return
         try:
             if prm_release.api("updates/current", timeout=5) is not None:
                 return
@@ -50,7 +52,7 @@ def publish_slot(stop, slot):
 def mark_attempt(state, recorded):
     with (state / ".publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if not (state / "pending.json").exists():
+        if not any((state / name).exists() for name in ("pending.json", "pending-prm-config.json")):
             prm_release.advance_slot(state, recorded)
 
 
@@ -69,7 +71,7 @@ def main():
     state = Path(os.environ.get("RULES_STATE", "/data/state"))
     marker = state / ".scheduled-slot"
     while not stop.is_set():
-        if (state / "pending.json").exists():
+        if any((state / name).exists() for name in ("pending.json", "pending-prm-config.json")):
             try:
                 result = subprocess.run([sys.executable, "-m", "prm_release", "reconcile"], timeout=840)
             except subprocess.TimeoutExpired:

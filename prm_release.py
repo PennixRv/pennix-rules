@@ -135,8 +135,16 @@ def seed(policy, data):
 
 def write_json(path, data):
     staged = path.with_suffix(".new")
-    staged.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    with staged.open("w") as output:
+        output.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        output.flush()
+        os.fsync(output.fileno())
     staged.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def advance_slot(state, value):
@@ -227,6 +235,9 @@ def wait_prm_update(job):
 
 
 def update(policy, report, versions=None, *, resolved=None):
+    patch_state = STATE / "pending-prm-config.json"
+    if patch_state.exists():
+        raise RuntimeError("Pending PRM write requires reconcile; do not resend")
     if versions is None:
         versions = sources(policy)
     report["sources"] = versions
@@ -235,14 +246,6 @@ def update(policy, report, versions=None, *, resolved=None):
         raise RuntimeError("An existing PRM job must settle before applying rule configuration")
     initial = api("config")
     running = initial["config"]
-    patch_state = STATE / "pending-prm-config.json"
-    if patch_state.exists():
-        pending = json.loads(patch_state.read_bytes())
-        if running == pending["after"]:
-            write_json(STATE / "managed-config.json", running)
-        elif running != pending["before"] or initial["version"] != pending["version"]:
-            raise RuntimeError("PRM configuration drifted during a pending managed patch")
-        patch_state.unlink()
     checked_config(running, desired)
     report["previous_provider_layout_matches"] = unpinned(running["rules"]) == unpinned(desired)
     operations = rule_updates(running["rules"], desired)
@@ -253,19 +256,29 @@ def update(policy, report, versions=None, *, resolved=None):
     for kind in GEO_FIELDS:
         expected.pop(kind, None)
     if operations:
-        write_json(patch_state, {"before": running, "after": expected, "version": initial["version"]})
+        write_json(patch_state, {"stage": "patch", "before": running, "after": expected,
+                                "version": initial["version"], "operation": operation_context(report)})
         api("config/patch", {"version": initial["version"], "ops": operations})
     config = api("config")
     if config["config"] != expected:
         raise RuntimeError("PRM effective rules did not match the resolved configuration")
     write_json(STATE / "managed-config.json", expected)
-    patch_state.unlink(missing_ok=True)
     # The POST may take effect even if the response does not arrive.
     report["prm_update_status"] = "unconfirmed"
+    intent = {"stage": "update", "config": config, "sources": versions, "desired": desired,
+              "operation": operation_context(report)}
+    write_json(patch_state, intent)
     job = api("updates", {"scope": "all"})["id"]
+    write_json(patch_state, intent | {"job": job})
     report["prm_job"] = job
     status = wait_prm_update(job)
     report["prm_update_status"] = status["status"]
+    validate_terminal(status, desired, report, intent)
+    patch_state.unlink()
+    return versions, config, job
+
+
+def validate_update(status, desired, report):
     issues = status["issues"]
     failed = {issue["subject"] for issue in issues if issue["stage"] == "rule"}
     partial = (
@@ -279,10 +292,57 @@ def update(policy, report, versions=None, *, resolved=None):
         status["status"] == "completed" and status["rules_succeeded"] == len(desired) and not issues
     )):
         summary = [f'{issue["stage"]}/{issue["subject"]}: {issue["message"]}' for issue in issues[:4]]
-        raise RuntimeError(f"PRM update {job} {status['status']}: {summary or status['warnings'][:4]}")
+        raise RuntimeError(f"PRM update {status.get('id', '?')} {status['status']}: {summary or status.get('warnings', [])[:4]}")
     if partial:
         report["rule_failures"] = {name: [i["message"] for i in issues if i["subject"] == name] for name in sorted(failed)}
-    return versions, config, job
+
+
+def operation_context(report):
+    return {key: report[key] for key in ("slot", "slot_marker", "initial_release", "started") if key in report}
+
+
+def close_prm_intent(pending, report):
+    for key, value in pending.get("operation", {}).items():
+        if key in ("slot", "slot_marker"):
+            report[key] = value
+    finish_report(report)
+    if report.get("slot_marker"):
+        advance_slot(STATE, report["slot_marker"])
+    (STATE / "pending-prm-config.json").unlink()
+
+
+def validate_terminal(status, desired, report, pending):
+    if status.get("scope") != "all" or status.get("status") not in {
+            "completed", "completed_with_errors", "failed", "cancelled"}:
+        raise RuntimeError("PRM terminal result is not a recognized result of the original all-scope job")
+    try:
+        validate_update(status, desired, report)
+    except RuntimeError as error:
+        report.update(status="failed", detail=str(error))
+        close_prm_intent(pending, report)
+        raise
+
+
+def reconcile_prm(report):
+    path = STATE / "pending-prm-config.json"
+    if not path.exists():
+        return
+    pending = json.loads(path.read_bytes())
+    observed = api("config")
+    if pending.get("stage") == "update":
+        if not pending.get("job") or observed != pending["config"]:
+            raise RuntimeError("Pending PRM update is unknown or its configuration changed; do not resend")
+        status = wait_prm_update(pending["job"])
+        report.update(prm_job=pending["job"], prm_update_status=status["status"])
+        validate_terminal(status, pending["desired"], report, pending)
+    elif observed["config"] == pending["after"]:
+        write_json(STATE / "managed-config.json", observed["config"])
+    else:
+        raise RuntimeError("Pending PRM patch has no confirmed effect; do not resend")
+    report["status"] = "interrupted"
+    report["detail"] = "PRM write settled without publishing a candidate; the original operation has ended"
+    close_prm_intent(pending, report)
+    return True
 
 
 def geo_record(definition, version):
@@ -487,6 +547,14 @@ def release_assets(release, files):
             for name in ("rules.yaml", *(f"public/{file}" for file in files))}
 
 
+def verified_assets(release):
+    files = release_files(release)
+    metadata = json.loads((release / "manifest.json").read_bytes())
+    if not metadata.get("assets") or release_assets(release, files) != metadata["assets"]:
+        raise RuntimeError("Rule assets differ from the original verified asset inventory")
+    return metadata
+
+
 def finish_report(report):
     report["finished"] = datetime.now(timezone.utc).isoformat()
     report["current_release"] = current()
@@ -531,12 +599,16 @@ def recover(report=None):
         raise RuntimeError("NAS points to an unknown release")
     if live == version and not record.get("reverting"):
         try:
+            verified_assets(RELEASES / version)
+            if previous:
+                verified_assets(RELEASES / previous)
             check_public(RELEASES / version / "public")
         except (OSError, RuntimeError, ValueError, IncompleteRead):
             record["reverting"] = True
             write_json(pending, record)
             if fallback:
-                release_files(RELEASES / fallback)
+                if not eligible_geo(verified_assets(RELEASES / fallback)):
+                    raise RuntimeError("Fallback has an unverifiable Geo source")
             point("current", fallback)
             if fallback != old:
                 point("previous", "")
@@ -549,10 +621,12 @@ def recover(report=None):
         return settle_pending(pending, record, version, status, report)
     if record.get("reverting") and live == version:
         if fallback:
-            release_files(RELEASES / fallback)
+            if not eligible_geo(verified_assets(RELEASES / fallback)):
+                raise RuntimeError("Fallback has an unverifiable Geo source")
         point("current", fallback)
         live = fallback
     if live:
+        verified_assets(RELEASES / live)
         check_public(RELEASES / live / "public")
     if live != old:
         point("previous", "")
@@ -618,7 +692,8 @@ def memoizable(report):
 def migration_fallback(old, candidate, probes):
     source = RELEASES / old
     staged = RELEASES / candidate
-    metadata = json.loads((source / "manifest.json").read_bytes())
+    metadata = verified_assets(source)
+    verified_assets(staged)
     if eligible_geo(metadata):
         return old
     new = json.loads((staged / "manifest.json").read_bytes())
@@ -650,10 +725,48 @@ def migration_fallback(old, candidate, probes):
     return version
 
 
-def provider_inputs(metadata, policy):
-    return metadata.get("rule_inputs") or {
-        rule["id"]: rule for rule in desired_rules(policy, metadata["sources"])
-    }
+def provider_inputs(metadata, policy, *, providers=None):
+    if not metadata.get("rule_inputs"):
+        raise ReviewRequired("Previous rule_inputs are missing; original input evidence is required")
+    inputs = metadata["rule_inputs"]
+    if (providers is not None and set(inputs) != set(providers)) or any(
+            not isinstance(rule, dict) or rule.get("id") != name
+            or not isinstance(rule.get("sources"), list) or not rule["sources"]
+            or any(not isinstance(entry, dict) or not ({"url", "ref", "content"} & entry.keys())
+                   or ("ref" in entry and entry["ref"] not in inputs)
+                   or ("url" in entry and not isinstance(entry["url"], str))
+                   for entry in rule.get("sources", ()))
+            for name, rule in inputs.items()):
+        raise ReviewRequired("Previous rule_inputs do not completely describe the accepted bundle")
+    return inputs
+
+
+def reviewed_inputs(policy, pins, previous, advancing):
+    if (not isinstance(advancing, list) or len(advancing) != len(set(advancing))
+            or any(not isinstance(name, str) or name not in policy["providers"].keys() | previous.keys()
+                   for name in advancing)):
+        raise ReviewRequired("Name the reviewed rule providers in advance")
+    desired = fixed_provider_versions(desired_rules(policy, pins),
+                                     {name: value for name, value in previous.items() if name not in advancing})
+    candidate = {rule["id"]: rule for rule in desired}
+
+    def upstream(rule):
+        return [{key: entry[key] for key in ("url", "ref") if key in entry}
+                for entry in rule.get("sources", ()) if "url" in entry or "ref" in entry]
+
+    changed = {name for name in previous.keys() | candidate.keys()
+               if upstream(previous.get(name, {})) != upstream(candidate.get(name, {}))}
+    affected = set(changed)
+    while True:
+        parents = {name for graph in (previous, candidate) for name, rule in graph.items()
+                   if any(entry.get("ref") in affected for entry in rule.get("sources", ()))}
+        if parents <= affected:
+            break
+        affected.update(parents)
+    missing = affected - set(advancing)
+    if missing:
+        raise ReviewRequired("Upstream changes require advance: " + ", ".join(sorted(missing)))
+    return desired
 
 
 def fixed_provider_versions(desired, previous):
@@ -730,7 +843,9 @@ def build_release(settings, report, release, reviewed=None):
     definitions = policy["geo_sources"]
     base = current()
     prior = (RELEASES / base / "public") if base else None
-    prior_metadata = json.loads((prior.parent / "manifest.json").read_bytes()) if prior else {}
+    prior_metadata = verified_assets(prior.parent) if prior else {}
+    old_bundle = yaml.safe_load((prior.parent / "rules.yaml").read_bytes()) if prior else None
+    prior_inputs = provider_inputs(prior_metadata, policy, providers=old_bundle["rule-providers"]) if prior else {}
     prior_geo = prior_metadata.get("geo", {})
     probes = settings.probes
     prior_probes = prior_metadata.get("probes", probes)
@@ -756,6 +871,8 @@ def build_release(settings, report, release, reviewed=None):
         if not isinstance(reviewed.get("bundle"), dict):
             raise ReviewRequired("Reviewed rules require the complete expected bundle")
         manual_upstream = prior and "sources" in reviewed
+        if prior and reviewed.get("advance") and not manual_upstream:
+            raise ReviewRequired("advance requires explicit reviewed sources pins")
         pins = reviewed.get("sources") if manual_upstream or not prior else prior_metadata["sources"]
         if not isinstance(pins, dict) or pins.keys() != policy["sources"].keys() or any(
             not isinstance(pin, (tuple, list)) or len(pin) != 2
@@ -765,16 +882,9 @@ def build_release(settings, report, release, reviewed=None):
         ):
             raise ReviewRequired("Reviewed rules require fixed revisions for all declared repositories")
         report["reviewed_base"] = base
-        if prior and prior_metadata.get("rule_inputs"):
-            desired = desired_rules(policy, pins)
-            previous = prior_metadata["rule_inputs"]
-            if manual_upstream:
-                advancing = reviewed.get("advance")
-                if (not isinstance(advancing, list) or not advancing
-                        or not all(isinstance(name, str) and name in policy["providers"] for name in advancing)):
-                    raise ReviewRequired("Name the reviewed rule providers in advance")
-                previous = {name: rule for name, rule in previous.items() if name not in advancing}
-            resolved = fixed_provider_versions(desired, previous)
+        if prior:
+            resolved = reviewed_inputs(policy, pins, prior_inputs,
+                                       reviewed.get("advance", []))
     elif prior is None:
         raise ReviewRequired("First publication requires an independent reviewed bundle")
 
@@ -794,7 +904,7 @@ def build_release(settings, report, release, reviewed=None):
     old = yaml.safe_load((prior.parent / "rules.yaml").read_bytes()) if prior else None
     held = set(report.get("rule_failures", ()))
     inputs = {rule["id"]: rule for rule in config.get("config", {}).get("rules", ())}
-    previous_inputs = provider_inputs(prior_metadata, policy) if prior and not reviewed else {}
+    previous_inputs = prior_inputs if prior and not reviewed else {}
 
     def keep_previous(names):
         if not prior or reviewed is not None:
@@ -899,10 +1009,8 @@ def build_release(settings, report, release, reviewed=None):
 def publish(version, probes, rollback=False, *, report=None):
     old = current()
     release = RELEASES / version
-    metadata = json.loads((release / "manifest.json").read_text())
+    metadata = verified_assets(release)
     files = release_files(release)
-    if "assets" in metadata and release_assets(release, files) != metadata["assets"]:
-        raise RuntimeError("Staged rule assets differ from the verified candidate")
     public = release / "public"
     if version == old:
         check_public(public)
@@ -911,8 +1019,10 @@ def publish(version, probes, rollback=False, *, report=None):
         raise RuntimeError("Staged release was verified against a different current batch")
     if old:
         previous = RELEASES / old
-        old_manifest = json.loads((previous / "manifest.json").read_text())
+        old_manifest = verified_assets(previous)
         if (files == old_manifest["files"]
+                and metadata.get("rule_inputs") == old_manifest.get("rule_inputs")
+                and metadata.get("sources") == old_manifest.get("sources")
                 and geo_identities(metadata.get("geo", {})) == geo_identities(old_manifest.get("geo", {}))
                 and metadata.get("probes") == old_manifest.get("probes")
                 and (release / "rules.yaml").read_bytes() == (previous / "rules.yaml").read_bytes()
@@ -941,12 +1051,16 @@ def publish(version, probes, rollback=False, *, report=None):
 def run(action, version, settings, report, reviewed=None):
     if reviewed is not None and action != "stage":
         raise ValueError("Reviewed rules may only be staged for explicit promotion")
+    if (STATE / "pending-prm-config.json").exists():
+        raise RuntimeError("Resolve the pending PRM write with reconcile before any new operation")
     if action in ("publish", "promote", "rollback"):
         settled = recover()
         if action == "publish" and report.get("slot_marker") and settled and (
                 report["slot_marker"] == settled.get("slot_marker")):
             report.clear()
             report.update(settled)
+            if settled["status"] not in {"published", "rolled-back"}:
+                raise RuntimeError("Recovered publication did not adopt the candidate")
             return settled["status"]
     if action in ("promote", "rollback"):
         report["candidate"] = version
@@ -980,9 +1094,9 @@ def run(action, version, settings, report, reviewed=None):
         last_scheduled = STATE / "last-scheduled.json"
         if slot:
             previous = json.loads(last_scheduled.read_bytes()) if last_scheduled.exists() else {}
-            if previous.get("public_check_day") != slot[:10] or previous.get("current_release") != base:
-                check_public(prior / "public")
-                report["public_readback_batch"] = base
+            verified_assets(prior)
+            check_public(prior / "public")
+            report["public_readback_batch"] = base
             report["public_check_day"] = slot[:10]
         report["input_snapshot"] = automatic_inputs(settings, report, metadata)
         if slot:
@@ -1026,7 +1140,29 @@ def main():
         check_readback_origin()
         with (STATE / ".publish.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            recover()
+            report = {"started": datetime.now(timezone.utc).isoformat(), "action": "reconcile",
+                      "initial_release": current()}
+            try:
+                private_settled = reconcile_prm(report)
+                settled = recover(report)
+                if settled is None:
+                    live = current()
+                    if not live:
+                        raise RuntimeError("No current batch to reconcile")
+                    verified_assets(RELEASES / live)
+                    check_public(RELEASES / live / "public")
+                    report.update(status="interrupted" if private_settled else "unchanged",
+                                  public_readback_batch=live)
+                    if private_settled:
+                        raise RuntimeError("PRM write settled; candidate was not published")
+                elif report["status"] not in {"published", "rolled-back"}:
+                    raise RuntimeError("Publication settled without adopting the candidate")
+            except Exception as exc:
+                report.setdefault("status", "failed")
+                report["detail"] = str(exc)
+                raise
+            finally:
+                finish_report(report)
         return
     try:
         settings = configuration.load(POLICY_DIR)
@@ -1074,8 +1210,10 @@ def main():
                 and report["initial_release"]
                 and "settled_candidate" not in report
                 and report.get("prm_update_status") != "unconfirmed"
+                and "prm_job" not in report
                 and current() == report["initial_release"]
                 and not (STATE / "pending.json").exists()
+                and not (STATE / "pending-prm-config.json").exists()
                 and transient_network_error(exc)
             ):
                 report["retryable"] = True

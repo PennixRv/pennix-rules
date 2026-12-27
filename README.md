@@ -20,11 +20,15 @@ docker compose exec publisher python3 -m prm_release publish
 
 示例部署在上海时间 `05:30` 到 `23:30` 每三小时检查一次。通过 `PUBLISH_TIMEZONE` 配置 IANA 时区，通过 `PUBLISH_CHECK_TIMES` 配置逗号分隔的 `HH:MM` 时段，更新 Compose 中的发布器后生效。恢复时只补最近到期且未执行的时段。重复的夏令时本地时段仅执行一次，跳过不存在的时段。`PUBLISH_SCHEDULE_ENABLED=0` 可暂停调度，手动 `publish` 仍可运行。输入和现役批次未变时跳过重复编译，每天至少做一次完整公网回读。临时网络错误在现役可确认且 PRM 空闲时重试一次。`state/last-scheduled.json` 保留最近定时结果，`state/last-check.json` 记录最近操作。首次需要 `linux/amd64` 的 Mihomo 时，发布器从官方发行版下载并核验已固定的摘要，然后在 NAS 发布状态中缓存。
 
-回执里的 `public_readback_batch` 标记本次实际通过公网回读的批次。当天跳过重复回读时只保留 `public_check_day`，不写 `public_readback_batch`。
+回执里的 `public_readback_batch` 标记本次实际通过公网回读的批次。同输入可跳过重复编译，但每次成功的 `unchanged` 仍重新回读当前批次，不以当天旧成功代签。
 
 Gemini 规则沿用原提供者及受保护后缀。迁移目标时，将该条规则和同一提供者的探针期望改为 `automatic_updates.roles.proxy`，经过审阅后再发布；保留对历史 `Gemini` 目标的读取。新目标发布前，确认订阅写者已能处理不含 Gemini 专组的规则批次。需要接回旧订阅写者时，先恢复旧规则和匹配的探针配置。
 
 发布器按 PRM 作业 ID 等待结果，最多 480 秒。轮询遭遇临时传输错误时只继续读取原作业；请求结果未确认时，回执将 `prm_update_status` 记为 `unconfirmed`，不自动重发更新。PRM 结清且返回可核对的部分失败时，才按下述规则检查能否保留对应旧产物。
+
+配置 PATCH 与作业 POST 均在发送前写入私有 `pending-prm-config.json`。PATCH 仍为旧值或 PRM 空闲不证明未发送；作业 ID 未落盘时也不得盲重发。已知作业只能回读该 ID 和原配置；`reconcile` 可结清已确认 PATCH／作业。原操作及槽位在现有意图中保留：已知终态失败先存失败回执，已结清但未发布记中断，均非零结束原槽、不自动补发；下一独立操作可继续。已发 POST 后的读取错误不以 75 重跑整个发布。未知、缺 ID、未识别终态或漂移返回非零并保留意图，需维护者核原生历史后恢复，不能删除标记解除阻塞。调度同时检查私有意图与正式切批的 `pending.json`，存在任一个都不推进槽位或补发；CLI 快捷路径同样不能绕过。
+
+复用、冻结、晋升、恢复和回退旧批次前，必须按原 `manifest.assets` 核验完整资产。已有批次缺原清单或缺所需 `rule_inputs` 时拒绝相关操作，保留原文件，不按当前配置或当前字节补签。所有有基线的 `--reviewed` 都冻结未批准的实际上游输入，包括没有 `sources`／`advance` 的调用；旧、新引用的传递影响越界时列出必须点名的集合。仅同仓但未受影响的集合不扩大批准范围。本地已审编辑与上游推进分开，同字节换源仍采用新 `rule_inputs`，不被“无变化”快捷判断吞掉。
 
 日常发布先尝试全部输入。只有能定位到已知集合或旧版可验证的同来源 Geo 输入时，才在重新校验后发布包含这些旧产物的统一批次。私有清单 `rule_inputs` 记录每个实际发布集合的来源，报告同时保留待审差异和保留的输入。`automatic_updates.roles` 将 `proxy`、`media`、`games` 映射到策略组名，将 `domestic_ip` 映射到直连集合名；可选 `apple` 声明独立且非内置的 Apple 策略组，省略时原行为不变。`automatic_updates` 还可声明 `proxy` 集合、`proxy_removals`、`services` 专用域根、`domestic_ip` 和 `deferred_direct` 区间。默认只接受可证明等价的变化。`domestic_ip` 仅允许经上一有效 `Country.mmdb` 整段核对为 `CN` 且由兜底进入直连的新增区间。
 
