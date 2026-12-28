@@ -48,6 +48,10 @@ class ScheduleTests(unittest.TestCase):
             mark_attempt(state, "2026-11-26T05:30")
             self.assertFalse((state / ".scheduled-slot").exists())
             (state / "pending.json").unlink()
+            (state / "pending-prm-config.json").write_text("{}")
+            mark_attempt(state, "2026-11-26T05:30")
+            self.assertFalse((state / ".scheduled-slot").exists())
+            (state / "pending-prm-config.json").unlink()
             mark_attempt(state, "2026-11-26T05:30")
             self.assertEqual((state / ".scheduled-slot").read_text().strip(), "2026-11-26T05:30")
 
@@ -302,6 +306,244 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "configuration drift"):
             release.checked_config(initial | {"rules": [self.rule | {"ops": [{"type": "exclude_kinds"}]}]}, [self.rule])
 
+    def test_reviewed_inputs_freeze_upstream_and_require_transitive_approval(self):
+        policy = {"sources": {"origin": ["org/repo", "main"]}, "providers": {
+            "b": ["origin", "b.list", "classical"], "c": ["origin", "c.list", "classical"],
+            "a": {"sources": [{"ref": "b"}]}, "d": {"sources": [{"ref": "a"}]},
+        }}
+        old = {"origin": ["org/repo", "a" * 40]}
+        new = {"origin": ["org/repo", "b" * 40]}
+        previous = {rule["id"]: rule for rule in release.desired_rules(policy, old)}
+        frozen = release.reviewed_inputs(policy, new, previous, [])
+        self.assertEqual({rule["id"]: rule for rule in frozen}, previous)
+        with self.assertRaisesRegex(release.ReviewRequired, "advance: a, d"):
+            release.reviewed_inputs(policy, new, previous, ["b"])
+        approved = {rule["id"]: rule for rule in release.reviewed_inputs(policy, new, previous, ["a", "b", "d"])}
+        self.assertEqual(approved["c"], previous["c"])
+        for change in (
+            {"b": ["origin", "other.list", "classical"]},
+            {"a": {"sources": [{"ref": "c"}]}},
+        ):
+            altered = policy | {"providers": policy["providers"] | change}
+            with self.assertRaises(release.ReviewRequired):
+                release.reviewed_inputs(altered, old, previous, [])
+        with self.assertRaisesRegex(release.ReviewRequired, "rule_inputs"):
+            release.provider_inputs({"sources": old}, policy)
+
+    def test_patch_before_value_is_unknown_not_permission_to_resend(self):
+        initial = {"clients": release.CLIENTS, "rules": [self.rule],
+                   "update": {"schedule": {"mode": "manual"}}}
+        marker = release.STATE / "pending-prm-config.json"
+        release.write_json(marker, {"before": initial, "after": initial | {"rules": []}, "version": 1})
+        with patch.object(release, "api", return_value={"config": initial, "version": 1}) as api:
+            with self.assertRaisesRegex(RuntimeError, "do not resend"):
+                release.update({}, {})
+        api.assert_not_called()
+        self.assertTrue(marker.exists())
+
+    def test_post_intent_survives_hard_interrupt_and_blocks_replay(self):
+        config = {"clients": release.CLIENTS, "rules": [self.rule],
+                  "update": {"schedule": {"mode": "manual"}}}
+        marker = release.STATE / "pending-prm-config.json"
+
+        def api(path, body=None):
+            if path == "updates/current":
+                return None
+            if path == "config":
+                return {"config": config, "version": 1}
+            if path == "updates":
+                self.assertEqual(json.loads(marker.read_bytes())["stage"], "update")
+                raise KeyboardInterrupt()
+            self.fail(path)
+
+        with patch.object(release, "api", side_effect=api):
+            with self.assertRaises(KeyboardInterrupt):
+                release.update({}, {}, {}, resolved=[self.rule])
+        with patch.object(release, "api") as api:
+            with self.assertRaisesRegex(RuntimeError, "requires reconcile"):
+                release.update({}, {})
+            api.assert_not_called()
+        self.assertTrue(marker.exists())
+
+    def test_completed_post_consumes_slot_before_intent_removal(self):
+        config = {"clients": release.CLIENTS, "rules": [self.rule],
+                  "update": {"schedule": {"mode": "manual"}}}
+        slot = "2026-11-26T05:30"
+        terminal = {"id": "original", "scope": "all", "status": "completed", "issues": [],
+                    "rules_failed": 0, "rules_succeeded": 1}
+        with (patch.object(release, "api", side_effect=lambda path, body=None: (
+                {"id": "original"} if path == "updates" else None if path == "updates/current"
+                else {"config": config, "version": 1})),
+              patch.object(release, "wait_prm_update", return_value=terminal)):
+            release.update({}, {"slot": slot, "slot_marker": slot}, {}, resolved=[self.rule])
+        self.assertEqual((release.STATE / ".scheduled-slot").read_text().strip(), slot)
+        self.assertEqual(json.loads((release.STATE / "last-check.json").read_bytes())["status"], "interrupted")
+        self.assertFalse((release.STATE / "pending-prm-config.json").exists())
+
+    def test_known_post_recovery_only_reads_the_original_job(self):
+        config = {"version": 1, "config": {"rules": [self.rule]}}
+        marker = release.STATE / "pending-prm-config.json"
+        slot = "2026-11-26T05:30"
+        release.write_json(marker, {"stage": "update", "job": "original", "config": config,
+                                   "sources": {}, "desired": [self.rule],
+                                   "operation": {"slot": slot, "slot_marker": slot}})
+        terminal = {"id": "original", "scope": "all", "status": "completed", "issues": [],
+                    "rules_failed": 0, "rules_succeeded": 1}
+        with (patch.object(release, "api", return_value=config) as api,
+              patch.object(release, "wait_prm_update", return_value=terminal) as wait):
+            release.reconcile_prm({})
+        api.assert_called_once_with("config")
+        wait.assert_called_once_with("original")
+        self.assertFalse(marker.exists())
+        self.assertEqual((release.STATE / ".scheduled-slot").read_text().strip(), slot)
+        self.assertEqual(json.loads((release.STATE / "last-check.json").read_bytes())["status"], "interrupted")
+        self.assertFalse((release.STATE / "last-success.json").exists())
+
+    def test_terminal_failure_is_recorded_and_ends_its_slot_without_adopting_output(self):
+        marker = release.STATE / "pending-prm-config.json"
+        config = {"version": 1, "config": {"rules": [self.rule]}}
+        slot = "2026-11-26T05:30"
+        release.write_json(marker, {"stage": "update", "job": "original", "config": config,
+                                   "desired": [self.rule], "operation": {"slot": slot, "slot_marker": slot}})
+        terminal = {"id": "original", "scope": "all", "status": "failed",
+                    "issues": [{"subject": "geo", "stage": "geo", "message": "failed"}]}
+        with (patch.object(release, "api", return_value=config),
+              patch.object(release, "wait_prm_update", return_value=terminal),
+              self.assertRaisesRegex(RuntimeError, "original.*failed")):
+            release.reconcile_prm({})
+        self.assertFalse(marker.exists())
+        self.assertEqual((release.STATE / ".scheduled-slot").read_text().strip(), slot)
+        report = json.loads((release.STATE / "last-check.json").read_bytes())
+        self.assertEqual(report["status"], "failed")
+        self.assertFalse((release.STATE / "last-success.json").exists())
+        self.assertEqual(release.current(), "")
+
+    def test_unknown_intent_blocks_memoization_and_config_adoption_before_native_reads(self):
+        marker = release.STATE / "pending-prm-config.json"
+        marker.write_text('{"stage":"update"}')
+        for action in ("publish", "stage", "adopt-config", "promote", "rollback"):
+            with patch.object(release, "api") as api, patch.object(release, "stage") as stage:
+                with self.assertRaisesRegex(RuntimeError, "pending PRM write"):
+                    release.run(action, None, self.settings(), {"slot": "2026-11-26T05:30"})
+            api.assert_not_called()
+            stage.assert_not_called()
+        self.assertTrue(marker.exists())
+
+    def test_removed_upstream_provider_can_be_explicitly_reviewed(self):
+        previous = {"a": {"id": "a", "sources": [{"ref": "b"}]},
+                    "b": {"id": "b", "sources": [{"url": "https://source.test/b"}]},
+                    "c": {"id": "c", "name": "c", "outputs": ["mihomo"], "sources": [{"content": "kept"}]}}
+        policy = {"sources": {}, "providers": {"a": {"sources": [{"ref": "c"}]},
+                                              "c": {"sources": [{"content": "kept"}]}}}
+        result = release.reviewed_inputs(policy, {}, previous, ["a", "b"])
+        self.assertEqual({row["id"] for row in result}, {"a", "c"})
+        with self.assertRaisesRegex(release.ReviewRequired, "completely describe"):
+            release.provider_inputs({"rule_inputs": {"a": previous["a"]}}, policy, providers={"a", "b", "c"})
+
+    def test_advance_without_explicit_pin_cannot_promote_a_retained_provider(self):
+        old = "20261126T000001000000Z"
+        public = self.setup_release(old, "")
+        expected = {"rule-providers": {"ordinary": release.read_provider(b"payload: ['DOMAIN,example.test']")},
+                    "rules": ["RULE-SET,ordinary,PROXY", "MATCH,DIRECT"]}
+        (public.parent / "rules.yaml").write_text(release.yaml.safe_dump(expected))
+        self.seal_release(public, rule_inputs={"ordinary": self.rule},
+                          sources={"origin": ["org/repo", "b" * 40]})
+        release.point("current", old)
+        settings = self.settings({"providers": {"ordinary": ["origin", "ordinary.list", "classical"]},
+                                  "sources": {"origin": ["org/repo", "main"]},
+                                  "early_rules": [], "rules": expected["rules"]})
+        with patch.object(release, "update") as update:
+            with self.assertRaisesRegex(release.ReviewRequired, "explicit reviewed sources"):
+                release.stage(settings, {}, {"base": old, "bundle": expected, "advance": ["ordinary"]})
+        update.assert_not_called()
+
+    def test_corrupt_activated_candidate_recovers_only_verified_fallback(self):
+        old, candidate = "20261126T000001000000Z", "20261126T000002000000Z"
+        previous = self.setup_release(old, "")
+        staged = self.setup_release(candidate, old)
+        (staged / "GeoIP.dat").write_bytes(b"corrupt")
+        pending = release.STATE / "pending.json"
+        release.write_json(pending, {"old": old, "version": candidate})
+        release.point("current", candidate)
+        with patch.object(release, "check_public") as readback:
+            with self.assertRaisesRegex(RuntimeError, "original verified"):
+                release.recover()
+        self.assertEqual(release.current(), old)
+        readback.assert_called_once_with(previous)
+        self.assertTrue(staged.parent.exists())
+        self.assertFalse(pending.exists())
+        release.point("current", candidate)
+        release.write_json(pending, {"old": old, "version": candidate})
+        (previous / "GeoIP.dat").write_bytes(b"also corrupt")
+        with self.assertRaises(RuntimeError):
+            release.recover()
+        self.assertEqual(release.current(), candidate)
+        self.assertTrue(pending.exists())
+
+    def test_first_reviewed_install_does_not_require_previous_inputs(self):
+        policy = {"providers": {"ordinary": ["origin", "ordinary.list", "classical"]},
+                  "sources": {"origin": ["org/repo", "main"]}, "early_rules": [],
+                  "rules": ["RULE-SET,ordinary,PROXY", "MATCH,DIRECT"],
+                  "geo_sources": GEO | {"GeoSite.dat": GEO["GeoSite.dat"] | {"license": "CC BY 4.0"}}}
+        expected = {"rule-providers": {"ordinary": release.read_provider(b"payload: ['DOMAIN,example.test']")},
+                    "rules": policy["rules"]}
+        pins = {"origin": ["org/repo", "a" * 40]}
+        config = {"version": 1, "config": {"rules": [self.rule]}}
+
+        def geo(definitions, target, *args):
+            for name in release.GEO_FILES:
+                (target / name).write_bytes(b"fixture")
+            return {name: release.geo_record(definition, "a" * 40 if name.endswith(".dat") else "2026-11")
+                    for name, definition in definitions.items()}
+
+        with (patch.object(release, "update", return_value=(pins, config, "job")),
+              patch.object(release, "api", side_effect=lambda endpoint: {
+                  "config": config, "updates/current": None, "updates?limit=1": {"items": [{"id": "job"}]}}[endpoint]),
+              patch.object(release, "request", return_value=b"payload: ['DOMAIN,example.test']"),
+              patch.object(release, "collect_geo", side_effect=geo),
+              patch.object(verify_release, "check_core")):
+            version = release.stage(self.settings(policy), {}, {"base": "", "sources": pins, "bundle": expected})
+        metadata = release.verified_assets(release.RELEASES / version)
+        self.assertEqual(metadata["rule_inputs"], {"ordinary": self.rule})
+
+    def test_reconcile_without_pending_checks_current_and_records_actual_readback(self):
+        version = "20261126T000001000000Z"
+        public = self.setup_release(version, "")
+        release.point("current", version)
+        with (patch("sys.argv", ["prm_release", "reconcile"]),
+              patch.object(release, "check_public") as check):
+            release.main()
+        check.assert_called_once_with(public)
+        report = json.loads((release.STATE / "last-check.json").read_bytes())
+        self.assertEqual((report["status"], report["public_readback_batch"]), ("unchanged", version))
+
+    def test_missing_or_corrupt_old_assets_block_reuse_and_recovery(self):
+        old, candidate = "20261126T000001000000Z", "20261126T000002000000Z"
+        public = self.setup_release(old, "")
+        self.setup_release(candidate, old)
+        release.point("current", old)
+        path = public.parent / "manifest.json"
+        metadata = json.loads(path.read_bytes())
+        for broken in (metadata | {"assets": {}}, metadata):
+            release.write_json(path, broken)
+            (public / "GeoIP.dat").write_bytes(b"corrupt")
+            with patch.object(release, "check_public") as check:
+                with self.assertRaisesRegex(RuntimeError, "original verified"):
+                    release.publish(candidate, {})
+            check.assert_not_called()
+            self.assertEqual(release.current(), old)
+
+    def test_same_byte_rule_input_change_is_adopted(self):
+        old, candidate = "20261126T000001000000Z", "20261126T000002000000Z"
+        previous = self.setup_release(old, "")
+        staged = self.setup_release(candidate, old)
+        self.seal_release(previous, rule_inputs={"ordinary": self.rule})
+        self.seal_release(staged, rule_inputs={"ordinary": self.rule | {"sources": [{"content": "DOMAIN,example.test"}]}})
+        release.point("current", old)
+        with patch.object(release, "check_public"):
+            self.assertEqual(release.publish(candidate, {}), "published")
+        self.assertEqual(release.current(), candidate)
+
     def test_prm_consumes_late_partial_result_from_the_original_job(self):
         now = 0
         config = {"clients": release.CLIENTS, "rules": [self.rule],
@@ -382,12 +624,28 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((receipt["status"], receipt["prm_update_status"]), ("failed", "unconfirmed"))
         self.assertNotIn("retryable", receipt)
 
+    def test_read_failure_after_completed_job_cannot_retry_the_whole_publish(self):
+        def read_failed(*args):
+            args[3].update(prm_update_status="completed", prm_job="already-sent")
+            raise ConnectionError("later read failed")
+
+        with (patch("sys.argv", ["prm_release", "publish"]),
+              patch.object(release.configuration, "load", return_value=self.settings()),
+              patch.object(release, "check_configuration_version"), patch.object(release, "check_readback_origin"),
+              patch.object(release, "current", return_value="active"),
+              patch.object(release, "run", side_effect=read_failed), self.assertRaises(ConnectionError)):
+            release.main()
+        report = json.loads((release.STATE / "last-check.json").read_bytes())
+        self.assertNotIn("retryable", report)
+        self.assertEqual(report["prm_job"], "already-sent")
+
     def test_reviewed_stage_cannot_hide_extra_rules_or_switch_the_live_batch(self):
         import yaml
 
         old = "20261126T000001000000Z"
         source = ["org/repo", "a" * 40]
-        policy = {"providers": {"ordinary": {}}, "sources": {"origin": ["org/repo", "main"]},
+        policy = {"providers": {"ordinary": ["origin", "ordinary.list", "classical"]},
+                  "sources": {"origin": ["org/repo", "main"]},
                   "early_rules": [], "rules": ["RULE-SET,ordinary,PROXY", "MATCH,DIRECT"]}
         public = self.setup_release(old, "")
         manifest = {"version": old, "base": "", "files": sorted(p.name for p in public.iterdir()),
@@ -399,10 +657,11 @@ class ReleaseTests(unittest.TestCase):
                                                  "payload": ["DOMAIN,old.example"]}},
                   "rules": ["DOMAIN,local,DIRECT", *policy["rules"]]}
         (public.parent / "rules.yaml").write_text(yaml.safe_dump(before))
+        self.seal_release(public, rule_inputs={"ordinary": self.rule})
         expected = before | {"rule-providers": {"ordinary": before["rule-providers"]["ordinary"] |
                                                {"payload": ["DOMAIN,new.example"]}}}
         reviewed = {"base": old, "bundle": expected}
-        config = {"version": 7}
+        config = {"version": 7, "config": {"rules": [self.rule]}}
         settings = self.settings(policy, before["rules"][:1])
         with (
             patch.multiple(release, POLICY_DIR=release.STATE),
@@ -422,7 +681,7 @@ class ReleaseTests(unittest.TestCase):
             fetch.return_value = b"payload: ['DOMAIN,new.example']"
             info = {}
             staged = release.stage(settings, info, reviewed)
-            update.assert_called_with(settings.policy, info, {"origin": source})
+            update.assert_called_with(settings.policy, info, {"origin": source}, resolved=[self.rule])
             self.assertEqual(release.current(), old)
             self.assertEqual((release.RELEASES / staged / "public/GeoIP.dat").read_bytes(),
                              (public / "GeoIP.dat").read_bytes())
@@ -461,7 +720,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue(report["skipped_build"])
             self.assertEqual(report["retained_providers"], {"one": []})
 
-    def test_same_day_memoized_check_does_not_claim_fresh_public_readback(self):
+    def test_same_day_memoized_check_still_verifies_current_public_readback(self):
         current = "20261126T000001000000Z"
         self.setup_release(current, "")
         release.point("current", current)
@@ -474,8 +733,8 @@ class ReleaseTests(unittest.TestCase):
         with (patch.object(release, "automatic_inputs", return_value=snapshot),
               patch.object(release, "check_public") as check):
             self.assertEqual(release.run("publish", None, self.settings(), report), "unchanged")
-        check.assert_not_called()
-        self.assertNotIn("public_readback_batch", report)
+        check.assert_called_once()
+        self.assertEqual(report["public_readback_batch"], current)
 
     def test_pending_source_review_still_checks_current_public_batch(self):
         old = "20261126T000001000000Z"
@@ -560,8 +819,9 @@ class ReleaseTests(unittest.TestCase):
         policy = {"providers": {name: ["origin", f"{name}.list", "classical"] for name in before["rule-providers"]},
                   "sources": {"origin": ["org/repo", "main"]}, "early_rules": [], "rules": rules[1:],
                   "automatic_updates": {"roles": ROLES, "proxy": ["ordinary"]}}
-        release.write_json(public.parent / "manifest.json", {"sources": prior, "geo": geo_metadata(),
+        release.write_json(public.parent / "manifest.json", {"version": public.parent.name, "sources": prior, "geo": geo_metadata(),
             "rule_inputs": {item["id"]: item for item in release.desired_rules(policy, prior)}})
+        self.seal_release(public)
         (release.STATE / "household-rules.yaml").write_text(yaml.safe_dump(rules[:1]))
         config = {"config": {"rules": release.desired_rules(policy, new)}}
         def fetch(url):
@@ -720,11 +980,19 @@ class ReleaseTests(unittest.TestCase):
         files = ["GeoSite.dat", "GeoIP.dat", "Country.mmdb", "ASN.mmdb"]
         for path in files:
             (public / path).write_text(path)
-        (folder / "rules.yaml").write_text("same rules")
+        (folder / "rules.yaml").write_text(release.yaml.safe_dump(bundle(ordinary=["DOMAIN,example.test"])))
         release.write_json(folder / "manifest.json", {
             "version": version, "base": base, "files": files, "geo": geo_metadata(),
+            "rule_inputs": {"ordinary": self.rule},
         })
+        self.seal_release(public)
         return public
+
+    def seal_release(self, public, **extra):
+        metadata = json.loads((public.parent / "manifest.json").read_bytes()) | extra
+        metadata["files"] = sorted(str(path.relative_to(public)) for path in public.rglob("*") if path.is_file())
+        metadata["assets"] = release.release_assets(public.parent, metadata["files"])
+        release.write_json(public.parent / "manifest.json", metadata)
 
     def test_unchanged_release_checks_actual_public_files(self):
         old = "20261126T000001000000Z"
