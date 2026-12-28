@@ -365,6 +365,21 @@ class ReleaseTests(unittest.TestCase):
             api.assert_not_called()
         self.assertTrue(marker.exists())
 
+    def test_completed_post_consumes_slot_before_intent_removal(self):
+        config = {"clients": release.CLIENTS, "rules": [self.rule],
+                  "update": {"schedule": {"mode": "manual"}}}
+        slot = "2026-11-26T05:30"
+        terminal = {"id": "original", "scope": "all", "status": "completed", "issues": [],
+                    "rules_failed": 0, "rules_succeeded": 1}
+        with (patch.object(release, "api", side_effect=lambda path, body=None: (
+                {"id": "original"} if path == "updates" else None if path == "updates/current"
+                else {"config": config, "version": 1})),
+              patch.object(release, "wait_prm_update", return_value=terminal)):
+            release.update({}, {"slot": slot, "slot_marker": slot}, {}, resolved=[self.rule])
+        self.assertEqual((release.STATE / ".scheduled-slot").read_text().strip(), slot)
+        self.assertEqual(json.loads((release.STATE / "last-check.json").read_bytes())["status"], "interrupted")
+        self.assertFalse((release.STATE / "pending-prm-config.json").exists())
+
     def test_known_post_recovery_only_reads_the_original_job(self):
         config = {"version": 1, "config": {"rules": [self.rule]}}
         marker = release.STATE / "pending-prm-config.json"
@@ -523,7 +538,7 @@ class ReleaseTests(unittest.TestCase):
         previous = self.setup_release(old, "")
         staged = self.setup_release(candidate, old)
         self.seal_release(previous, rule_inputs={"ordinary": self.rule})
-        self.seal_release(staged, rule_inputs={"ordinary": self.rule | {"sources": [{"ref": "other"}]}})
+        self.seal_release(staged, rule_inputs={"ordinary": self.rule | {"sources": [{"content": "DOMAIN,example.test"}]}})
         release.point("current", old)
         with patch.object(release, "check_public"):
             self.assertEqual(release.publish(candidate, {}), "published")
@@ -804,7 +819,7 @@ class ReleaseTests(unittest.TestCase):
         policy = {"providers": {name: ["origin", f"{name}.list", "classical"] for name in before["rule-providers"]},
                   "sources": {"origin": ["org/repo", "main"]}, "early_rules": [], "rules": rules[1:],
                   "automatic_updates": {"roles": ROLES, "proxy": ["ordinary"]}}
-        release.write_json(public.parent / "manifest.json", {"sources": prior, "geo": geo_metadata(),
+        release.write_json(public.parent / "manifest.json", {"version": public.parent.name, "sources": prior, "geo": geo_metadata(),
             "rule_inputs": {item["id"]: item for item in release.desired_rules(policy, prior)}})
         self.seal_release(public)
         (release.STATE / "household-rules.yaml").write_text(yaml.safe_dump(rules[:1]))
@@ -965,9 +980,10 @@ class ReleaseTests(unittest.TestCase):
         files = ["GeoSite.dat", "GeoIP.dat", "Country.mmdb", "ASN.mmdb"]
         for path in files:
             (public / path).write_text(path)
-        (folder / "rules.yaml").write_text("same rules")
+        (folder / "rules.yaml").write_text(release.yaml.safe_dump(bundle(ordinary=["DOMAIN,example.test"])))
         release.write_json(folder / "manifest.json", {
             "version": version, "base": base, "files": files, "geo": geo_metadata(),
+            "rule_inputs": {"ordinary": self.rule},
         })
         self.seal_release(public)
         return public

@@ -155,8 +155,16 @@ def advance_slot(state, value):
         datetime.strptime(prior, SLOT_FORMAT)
     if value > prior:
         staged = marker.with_suffix(".scheduled-slot.tmp")
-        staged.write_text(value + "\n")
+        with staged.open("w") as output:
+            output.write(value + "\n")
+            output.flush()
+            os.fsync(output.fileno())
         staged.replace(marker)
+        directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def unpinned(rules):
@@ -274,7 +282,11 @@ def update(policy, report, versions=None, *, resolved=None):
     status = wait_prm_update(job)
     report["prm_update_status"] = status["status"]
     validate_terminal(status, desired, report, intent)
-    patch_state.unlink()
+    # A crash after the POST but before staging must not replay the same scheduled job.
+    if report.get("slot_marker"):
+        close_prm_intent(intent, report | {"status": "interrupted", "detail": "PRM settled; publication not yet confirmed"})
+    else:
+        patch_state.unlink()
     return versions, config, job
 
 
@@ -550,8 +562,12 @@ def release_assets(release, files):
 def verified_assets(release):
     files = release_files(release)
     metadata = json.loads((release / "manifest.json").read_bytes())
+    if metadata.get("version") != release.name:
+        raise RuntimeError("Rule batch identity differs from its manifest")
     if not metadata.get("assets") or release_assets(release, files) != metadata["assets"]:
         raise RuntimeError("Rule assets differ from the original verified asset inventory")
+    bundle = yaml.safe_load((release / "rules.yaml").read_bytes())
+    provider_inputs(metadata, None, providers=bundle["rule-providers"])
     return metadata
 
 
@@ -1089,12 +1105,11 @@ def run(action, version, settings, report, reviewed=None):
     base = current()
     if action == "publish" and base:
         prior = RELEASES / base
-        metadata = json.loads((prior / "manifest.json").read_bytes())
+        metadata = verified_assets(prior)
         slot = report.get("slot")
         last_scheduled = STATE / "last-scheduled.json"
         if slot:
             previous = json.loads(last_scheduled.read_bytes()) if last_scheduled.exists() else {}
-            verified_assets(prior)
             check_public(prior / "public")
             report["public_readback_batch"] = base
             report["public_check_day"] = slot[:10]
