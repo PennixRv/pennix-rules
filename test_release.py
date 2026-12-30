@@ -290,6 +290,29 @@ class ReleaseTests(unittest.TestCase):
             {"url": "https://raw.githubusercontent.com/org/repo/" + "a" * 40 + "/ordinary.list"}
         ]}
 
+    def test_point_ignores_stale_pid_link_and_cleans_only_its_own_failed_link(self):
+        old, new = "20261229T000000000000Z", "20261230T000000000000Z"
+        release.point("current", old)
+        stale = release.STATE / f".current-{release.os.getpid()}"
+        stale.symlink_to(Path("releases") / old)
+        replace = Path.replace
+        def fail(path, target):
+            if path.name.startswith(".current-"):
+                raise OSError("fixture_replace_failed")
+            return replace(path, target)
+        with patch.object(Path, "replace", fail):
+            with self.assertRaisesRegex(OSError, "fixture_replace_failed"):
+                release.point("current", new)
+        self.assertEqual(release.current(), old)
+        self.assertEqual(list(release.STATE.glob(".current-*")), [stale])
+        release.point("current", new)
+        self.assertEqual(release.current(), new)
+        self.assertEqual(list(release.STATE.glob(".current-*")), [stale])
+        release.point("previous", old)
+        self.assertEqual((release.STATE / "previous").readlink(), Path("releases") / old)
+        release.point("previous", "")
+        self.assertFalse((release.STATE / "previous").is_symlink())
+
     def settings(self, policy=None, household=()):
         return configuration.Configuration(
             {"geo_sources": GEO, "automatic_updates": {"roles": ROLES}} | (policy or {}),
