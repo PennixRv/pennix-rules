@@ -16,6 +16,7 @@ from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -487,9 +488,12 @@ def point(name, version):
     if not version:
         (STATE / name).unlink(missing_ok=True)
         return
-    pending = STATE / f".{name}-{os.getpid()}"
+    pending = STATE / f".{name}-{uuid4().hex}"
     pending.symlink_to(Path("releases") / version)
-    pending.replace(STATE / name)
+    try:
+        pending.replace(STATE / name)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def check_public(release):

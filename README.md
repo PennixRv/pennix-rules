@@ -45,8 +45,30 @@ Gemini 规则沿用原提供者及受保护后缀。迁移目标时，将该条�
 ## 验证
 
 ```sh
+python3 .github/test_image_release.py
 docker build -t home-rules:test .
 docker run --rm home-rules:test python3 -m unittest -v
 ```
 
 GitHub Actions 构建并测试源码，为 `v*` 标签发布对应的 GHCR 镜像。MIT 许可证覆盖本仓库的自有代码。PRM 镜像、Mihomo、外部规则和 Geo 数据均来自各自上游。
+
+### GeoSite的来源声明不等于统一数据许可
+
+现用`Loyalsoldier/v2ray-rules-dat`的仓库许可证为GPLv3；其README说明GeoSite基于`v2fly/domain-list-community`构建，并合入dnsmasq-china-list、GFWList及多种广告／跟踪列表。不能只据构建仓的LICENSE就把所有聚合数据填写为同一许可，也不能将本仓MIT用于这些产物。原始说明见`https://github.com/Loyalsoldier/v2ray-rules-dat#geositedat`和该仓`LICENSE`。
+
+沿用的GeoSite定义中`license: null`表示聚合数据的统一再分发许可**尚未独立核实**，不是公有领域、无需归属或许可审查通过。现役清单仍记录准确来源、提交和下载URL；公开响应提供来源及说明链接并声明未经修改。该历史兼容值只允许沿用已核同一来源，不解除首次发布或换源的许可／审阅门禁。需要从空白部署或更换来源时，先核各输入的适用声明及类别兼容，不照抄示例取得许可。GeoIP与DB-IP的既有来源、许可链接和归属分别保留。
+
+## 固定候选与同内容正式发行
+
+合入main后，在既有Image工作流中对main执行`workflow_dispatch`。镜像检查通过后，发布`ghcr.io/pennixrv/pennix-rules:candidate-<完整40位提交>`，不创建正式版本，不覆盖不同内容的旧候选。现场验证绑定CI摘要中的不可变manifest和tested config。
+
+全部必要整改、清理和现场验证完成后，在候选的准确main提交创建纯`vX.Y.Z`格式的annotated tag，正文只保留以下两个非空字段，各出现一次：
+
+```text
+Promote-Image: ghcr.io/pennixrv/pennix-rules@sha256:<完整manifest摘要>
+Tested-Config: sha256:<完整config摘要>
+```
+
+有声明的工作流核候选完整提交、main祖先关系、OCI revision／来源、linux/amd64、manifest与config，拉取并检查原候选，**不重新构建**，再复制同一manifest为正式版本。目标已存在且相同可重入，不同内容拒绝；声明缺项、重复、跨仓或不匹配时停止，不回退普通构建。
+
+没有提升声明的普通v标签继续原构建／检查／发布路径；轻量标签的提交正文不当作提升声明。镜像发行不代签规则批次发布或NAS采用，仍须原生维护、实际批次和四库正式读回。

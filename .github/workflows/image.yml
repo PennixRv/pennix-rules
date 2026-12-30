@@ -5,6 +5,11 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -21,39 +26,31 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Verify release source
-        if: github.ref_type == 'tag' && github.event_name == 'push'
-        run: git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
-      - name: Build and test
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         run: |
-          docker build --pull --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag home-rules:test .
-          docker run --rm --user 12345:12345 home-rules:test sh -ec \
-            'command -v curl git nginx; python3 -m unittest -v; apk info -v | sort'
-      - name: Publish release tag
-        if: github.ref_type == 'tag' && github.event_name == 'push'
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            test "$GITHUB_REF" = refs/heads/main
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - name: Test release metadata
+        run: python3 .github/test_image_release.py
+      - name: Registry login
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Select tested image input
+        id: release
+        run: python3 .github/image_release.py prepare
+      - name: Build image
+        if: steps.release.outputs.mode != 'promote'
         run: |
-          set -o pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker tag home-rules:test "$image"
-          # Containerd may report a manifest ID rather than the saved config ID.
-          archive="$RUNNER_TEMP/tested-image.tar"
-          docker image save --output "$archive" home-rules:test
-          config=$(tar -xOf "$archive" manifest.json | jq -er 'if length == 1 then .[0].Config else error("expected one tested image") end')
-          tested="sha256:$(tar -xOf "$archive" "$config" | sha256sum | cut -d ' ' -f1)"
-          rm "$archive"
-          test "$(docker image inspect home-rules:test --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
-          manifest=$(docker buildx imagetools inspect --raw "$image" 2>"$RUNNER_TEMP/registry-error") || {
-            grep -Eiq 'manifest unknown|: not found$' "$RUNNER_TEMP/registry-error" || {
-              cat "$RUNNER_TEMP/registry-error" >&2; exit 1;
-            }
-            docker push --platform linux/amd64 "$image"
-            manifest=$(docker buildx imagetools inspect --raw "$image")
-          }
-          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image")
-          manifest=$(docker buildx imagetools inspect --raw "${image%:*}@$digest")
-          test "$(jq -er '.config.digest' <<<"$manifest")" = "$tested"
-          printf 'Commit: `%s`\n\nImage: `%s@%s`\n\nPlatform: `linux/amd64`\n\nTested config: `%s`\n' \
-            "$GITHUB_SHA" "${image%:*}" "$digest" "$tested" >> "$GITHUB_STEP_SUMMARY"
+          docker build --pull --platform linux/amd64 --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" --tag home-rules:test .
+      - name: Test image
+        run: |
+          docker run --rm --user 12345:12345 home-rules:test sh -ec \
+            'command -v curl git nginx; python3 -m unittest -v; apk info -v | sort'
+      - name: Publish tested candidate or release
+        if: steps.release.outputs.mode == 'build' || steps.release.outputs.mode == 'promote'
+        run: python3 .github/image_release.py publish
